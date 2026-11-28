@@ -228,6 +228,19 @@ func (e *DefaultEvaluator) Evaluate(ctx context.Context, in *NormalizedHookInput
 }
 
 func (e *DefaultEvaluator) evaluatePreTool(ctx context.Context, in *NormalizedHookInput) *Decision {
+	// Rule 0 (RFC-2026-11-28-72): Evaluate native IDE Read/Write/Edit FilePath unconditionally
+	// before short-circuiting on empty shell Command.
+	if strings.TrimSpace(in.FilePath) != "" {
+		homeDir, _ := os.UserHomeDir()
+		pathPolicy := &SensitivePathPolicy{
+			UserHome:      homeDir,
+			WorkspaceRoot: e.resolveWorktreeRoot(in.CWD),
+		}
+		if dec := pathPolicy.EvaluateFilePath(in.FilePath, in.ToolName); dec != nil {
+			return e.finalizeDecision(ctx, in, dec)
+		}
+	}
+
 	rawCmd := in.Command
 	if strings.TrimSpace(rawCmd) == "" {
 		return &Decision{
@@ -568,7 +581,11 @@ func (e *DefaultEvaluator) emitDenyReceiptIfActive(ctx context.Context, in *Norm
 		nowFn = time.Now
 	}
 
-	cmdHash := sha256.Sum256([]byte(in.Command))
+	digestInput := in.Command
+	if strings.TrimSpace(digestInput) == "" {
+		digestInput = in.FilePath
+	}
+	cmdHash := sha256.Sum256([]byte(digestInput))
 	headSHA := readGitHeadSHAFast(worktreeRoot)
 
 	// Select amortized non-interactive signer: explicit -> Locksmith UDS (<=50ms, 0 Touch ID) -> ephemeral session Ed25519 fallback.
