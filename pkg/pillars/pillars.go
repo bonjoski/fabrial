@@ -1,12 +1,6 @@
-// Package pillars implements 3-State Smart Optional Discovery with 3-Layer Binary
-// Provenance & Identity Verification for security fabric pillars (Halfshard and Stormcage,
-// plus zero-execution Go buildinfo verification for all bonjoski ecosystem binaries).
-//
-// 3-State Contract:
-//   - State 1 (StateAbsent): Verified binary not found and NOT required in fabrial.yaml -> completely invisible.
-//   - State 2 (StateInstalled): Verified bonjoski binary found (Layers 1-3 passed) -> auto-discovered & active.
-//   - State 3 (StateRequiredMissing): Binary missing/invalid/tampered while explicitly required
-//     (or failing an explicit SHA-256 digest pin) -> fail-closed with exit code 126.
+// Package pillars implements 3-Layer Binary Provenance & Identity Verification
+// (zero-execution Go debug/buildinfo module identity, filesystem/UID/symlink hygiene,
+// and cryptographic SHA-256 digest pinning) for bonjoski ecosystem binaries.
 package pillars
 
 import (
@@ -14,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -21,51 +16,65 @@ import (
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
 
-// OptionalPillar identifies a private/optional ecosystem pillar subject to 3-state discovery.
-type OptionalPillar string
+// Pillar identifies a public bonjoski ecosystem pillar binary subject to provenance verification.
+type Pillar string
 
 const (
-	Halfshard OptionalPillar = "halfshard"
-	Stormcage OptionalPillar = "stormcage"
+	Airlock    Pillar = "airlock"
+	Aegisbox   Pillar = "aegisbox"
+	Argus      Pillar = "argus"
+	Locksmith  Pillar = "locksmith"
+	Conjoiner  Pillar = "conjoiner"
+	Soulcaster Pillar = "soulcaster"
+	Bomhound   Pillar = "bomhound"
+	Coppermind Pillar = "coppermind"
+	Tinmind    Pillar = "tinmind"
+	Oathgate   Pillar = "oathgate"
+	Fabrial    Pillar = "fabrial"
 )
 
-// DiscoveryState represents the resolved 3-state status of an optional pillar.
+// DiscoveryState represents the resolved verification state of a pillar binary.
 type DiscoveryState string
 
 const (
-	// StateAbsent indicates no verified binary is installed and it is not required by policy (invisible).
+	// StateAbsent indicates no verified binary is installed and it is not pinned/required by policy.
 	StateAbsent DiscoveryState = "absent"
-	// StateInstalled indicates a verified bonjoski executable passed Layers 1-3 (auto-discovered & active).
+	// StateInstalled indicates a verified bonjoski executable passed Layers 1-3.
 	StateInstalled DiscoveryState = "installed"
-	// StateRequiredMissing indicates the binary is missing/invalid/tampered while required or pinned (fail-closed).
+	// StateRequiredMissing indicates the binary is missing/invalid/tampered while pinned or required (fail-closed).
 	StateRequiredMissing DiscoveryState = "required_missing"
 )
 
-// ExitCodeRequiredMissing is the fail-closed exit code returned when a required optional pillar
+// ExitCodeRequiredMissing is the fail-closed exit code returned when a required or pinned pillar
 // is missing, unhealthy, or fails cryptographic digest verification (POSIX EACCES/ENOEXEC).
 const ExitCodeRequiredMissing = 126
 
 // LookupFunc resolves an executable name to an absolute canonical path or returns an error.
 type LookupFunc func(name string) (string, error)
 
-// Requirements captures explicit policy requirements and cryptographic pins for optional pillars.
+// Requirements captures explicit policy pinning constraints for ecosystem pillars.
 type Requirements struct {
-	RequireHalfshard    bool
-	RequireShield       bool // Deprecated backward-compatible monotonic alias for RequireHalfshard.
-	RequireStormcage    bool
 	StrictPillarPinning bool
 	PillarDigests       map[string]string
 }
 
-// IsHalfshardRequired reports whether Halfshard is explicitly required, monotonically honoring
-// legacy require_shield: true so existing hardened repositories never silently fail open.
-func (r Requirements) IsHalfshardRequired() bool {
-	return r.RequireHalfshard || r.RequireShield
+// HasPolicyPin reports whether pillar p has an explicit SHA-256 digest pin in fabrial.yaml.
+func (r Requirements) HasPolicyPin(p Pillar) bool {
+	if len(r.PillarDigests) == 0 {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(string(p)))
+	for k := range r.PillarDigests {
+		if strings.ToLower(strings.TrimSpace(k)) == target {
+			return true
+		}
+	}
+	return false
 }
 
-// Resolution captures the 3-state discovery and provenance verification result for an optional pillar.
+// Resolution captures the provenance verification result for a pillar.
 type Resolution struct {
-	Pillar     OptionalPillar
+	Pillar     Pillar
 	State      DiscoveryState
 	BinaryPath string
 	ModulePath string
@@ -74,8 +83,7 @@ type Resolution struct {
 	Err        error
 }
 
-// IsVisible returns true if the pillar should be surfaced in CLI output, doctor, or supervisor
-// (i.e. StateInstalled or StateRequiredMissing). In StateAbsent, it returns false.
+// IsVisible returns true if the pillar is installed or required-missing.
 func (r Resolution) IsVisible() bool {
 	return r.State == StateInstalled || r.State == StateRequiredMissing
 }
@@ -86,42 +94,45 @@ func (r Resolution) IsActive() bool {
 }
 
 // DisplayName returns the canonical capitalized display name of the pillar.
-func (p OptionalPillar) DisplayName() string {
-	switch p {
-	case Halfshard:
-		return "Halfshard"
-	case Stormcage:
-		return "Stormcage"
+func (p Pillar) DisplayName() string {
+	switch Pillar(strings.ToLower(strings.TrimSpace(string(p)))) {
+	case Airlock:
+		return "Airlock"
+	case Aegisbox:
+		return "Aegisbox"
+	case Argus:
+		return "Argus"
+	case Locksmith:
+		return "Locksmith"
+	case Conjoiner:
+		return "Conjoiner"
+	case Soulcaster:
+		return "Soulcaster"
+	case Bomhound:
+		return "Bomhound"
+	case Coppermind:
+		return "Coppermind"
+	case Tinmind:
+		return "Tinmind"
+	case Oathgate:
+		return "Oathgate"
+	case Fabrial:
+		return "Fabrial"
 	default:
 		return string(p)
 	}
 }
 
-// ConfigField returns the fabrial.yaml boolean field name that mandates this pillar.
-func (p OptionalPillar) ConfigField() string {
-	switch p {
-	case Halfshard:
-		return "require_halfshard"
-	case Stormcage:
-		return "require_stormcage"
-	default:
-		return "require_" + string(p)
+// IsKnownPillar reports whether name (case-insensitive) identifies a known public pillar.
+func IsKnownPillar(name string) (Pillar, bool) {
+	clean := strings.ToLower(strings.TrimSpace(name))
+	if _, ok := KnownBinaryIdentity(clean); ok {
+		return Pillar(clean), true
 	}
+	return "", false
 }
 
-// IsOptionalPillar reports whether name (case-insensitive) identifies an optional pillar.
-func IsOptionalPillar(name string) (OptionalPillar, bool) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "halfshard":
-		return Halfshard, true
-	case "stormcage":
-		return Stormcage, true
-	default:
-		return "", false
-	}
-}
-
-// RequirementsFromPolicy extracts optional pillar requirements and SHA-256 pins from a parsed fabrial Policy.
+// RequirementsFromPolicy extracts pillar pinning constraints from a parsed fabrial Policy.
 func RequirementsFromPolicy(p *policy.Policy) Requirements {
 	if p == nil {
 		return Requirements{}
@@ -134,16 +145,13 @@ func RequirementsFromPolicy(p *policy.Policy) Requirements {
 		}
 	}
 	return Requirements{
-		RequireHalfshard:    p.IsHalfshardRequired(),
-		RequireShield:       p.RequireShield,
-		RequireStormcage:    p.RequireStormcage,
 		StrictPillarPinning: p.StrictPillarPinning,
 		PillarDigests:       digests,
 	}
 }
 
 // LoadRequirements loads fabrial.yaml policy requirements starting from startDir (or explicitPath).
-// If no fabrial.yaml exists, it returns zero-value Requirements (all optional pillars unrequired).
+// If no fabrial.yaml exists, it returns zero-value Requirements.
 func LoadRequirements(explicitPath, startDir string) (Requirements, error) {
 	pol, _, err := policy.LoadPolicy(explicitPath, startDir)
 	if err != nil {
@@ -152,7 +160,7 @@ func LoadRequirements(explicitPath, startDir string) (Requirements, error) {
 	return RequirementsFromPolicy(pol), nil
 }
 
-// Resolver evaluates the 3-state contract using an injectable executable lookup function
+// Resolver evaluates 3-layer binary provenance using an injectable executable lookup function
 // and an optional local trust store path (defaulting to ~/.fabrial/trusted-pillars.json).
 type Resolver struct {
 	Lookup         LookupFunc
@@ -242,24 +250,17 @@ func (r *Resolver) trustStorePath() string {
 	return DefaultTrustStorePath()
 }
 
-// Resolve evaluates the 3-state contract and 3-layer binary provenance for a single optional pillar.
-func (r *Resolver) Resolve(p OptionalPillar, req Requirements) Resolution {
-	required := false
-	switch p {
-	case Halfshard:
-		required = req.IsHalfshardRequired()
-	case Stormcage:
-		required = req.RequireStormcage
-	}
+// Resolve evaluates 3-layer binary provenance and cryptographic SHA-256 pinning for a pillar.
+func (r *Resolver) Resolve(p Pillar, req Requirements) Resolution {
+	required := req.HasPolicyPin(p)
 
 	bin, err := r.lookup(string(p))
 	if err == nil && bin != "" {
 		// Layer 3: Verify SHA-256 cryptographic digest pin (when pinned or strict_pillar_pinning: true).
 		digest, pinErr := VerifyPinnedDigest(p, bin, req, r.trustStorePath())
 		if pinErr != nil {
-			// If strict_pillar_pinning rejected an unpinned binary while optional (not required),
-			// keep it hidden/unloaded rather than crashing unrelated workflows;
-			// ALWAYS fail closed on an explicit digest mismatch or when required!
+			// If strict_pillar_pinning rejected an unpinned binary that is not explicitly pinned in policy,
+			// treat it as StateAbsent unless required; ALWAYS fail closed on an explicit digest mismatch!
 			var ffe *ux.FixForwardError
 			isUnpinnedOnly := false
 			if asFixForward(pinErr, &ffe) && ffe.Code == "FABRIAL_PILLAR_UNPINNED" {
@@ -298,7 +299,7 @@ func (r *Resolver) Resolve(p OptionalPillar, req Requirements) Resolution {
 			Pillar:   p,
 			State:    StateRequiredMissing,
 			Required: true,
-			Err:      NewRequiredMissingError(p, ""),
+			Err:      NewRequiredMissingError(p, "pinned in fabrial.yaml pillar_digests"),
 		}
 	}
 
@@ -320,55 +321,73 @@ func asFixForward(err error, target **ux.FixForwardError) bool {
 	return false
 }
 
-// ResolveHalfshard evaluates the 3-state contract for Halfshard.
-func (r *Resolver) ResolveHalfshard(req Requirements) Resolution {
-	return r.Resolve(Halfshard, req)
-}
-
-// ResolveStormcage evaluates the 3-state contract for Stormcage.
-func (r *Resolver) ResolveStormcage(req Requirements) Resolution {
-	return r.Resolve(Stormcage, req)
-}
-
-// EnforceRequired verifies that all explicitly required (or digest-pinned) optional pillars pass.
+// EnforceRequired verifies that all pillars pinned in fabrial.yaml pillar_digests (or installed
+// while pinned in the local trust store) pass Layers 1-3 provenance and SHA-256 verification.
 // Returns a *ux.FixForwardError with ExitCode 126 on any required-missing or digest-mismatch failure.
 func (r *Resolver) EnforceRequired(req Requirements) error {
-	for _, p := range []OptionalPillar{Halfshard, Stormcage} {
-		res := r.Resolve(p, req)
-		if res.Err != nil {
-			return res.Err
+	// 1. Check every pillar explicitly pinned in fabrial.yaml pillar_digests (fail closed if missing or mismatched).
+	if len(req.PillarDigests) > 0 {
+		names := make([]string, 0, len(req.PillarDigests))
+		for k := range req.PillarDigests {
+			names = append(names, strings.ToLower(strings.TrimSpace(k)))
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if name == "" {
+				continue
+			}
+			res := r.Resolve(Pillar(name), req)
+			if res.Err != nil {
+				return res.Err
+			}
 		}
 	}
+
+	// 2. Check any pillars pinned in the local trust store if their binary is present on PATH.
+	if storePath := r.trustStorePath(); storePath != "" {
+		ts, err := LoadTrustStore(storePath)
+		if err != nil {
+			return NewDigestMismatchError(Fabrial, storePath, err.Error())
+		}
+		if len(ts.Digests) > 0 {
+			names := make([]string, 0, len(ts.Digests))
+			for k := range ts.Digests {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				p := Pillar(name)
+				if req.HasPolicyPin(p) {
+					continue // already verified above
+				}
+				if bin, err := r.lookup(name); err == nil && bin != "" {
+					if _, pinErr := VerifyPinnedDigest(p, bin, req, storePath); pinErr != nil {
+						return pinErr
+					}
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
-// Resolve evaluates the 3-state contract using the default resolver.
-func Resolve(p OptionalPillar, req Requirements) Resolution {
+// Resolve evaluates provenance using the default resolver.
+func Resolve(p Pillar, req Requirements) Resolution {
 	return DefaultResolver().Resolve(p, req)
 }
 
-// ResolveHalfshard evaluates Halfshard using the default resolver.
-func ResolveHalfshard(req Requirements) Resolution {
-	return DefaultResolver().ResolveHalfshard(req)
-}
-
-// ResolveStormcage evaluates Stormcage using the default resolver.
-func ResolveStormcage(req Requirements) Resolution {
-	return DefaultResolver().ResolveStormcage(req)
-}
-
-// EnforceRequired checks all required and pinned optional pillars using the default resolver.
+// EnforceRequired checks all pinned pillars using the default resolver.
 func EnforceRequired(req Requirements) error {
 	return DefaultResolver().EnforceRequired(req)
 }
 
 // NewRequiredMissingError constructs a calm UB-CLI-v2 FixForwardError (exit 126) for a
-// missing required optional pillar.
-func NewRequiredMissingError(p OptionalPillar, detail string) *ux.FixForwardError {
+// missing required or pinned pillar.
+func NewRequiredMissingError(p Pillar, detail string) *ux.FixForwardError {
 	name := p.DisplayName()
 	bin := string(p)
-	field := p.ConfigField()
-	summary := fmt.Sprintf("Required pillar %s (%s) not found on trusted PATH while %s: true is set", name, bin, field)
+	summary := fmt.Sprintf("Required pillar %s (%s) not found on trusted PATH", name, bin)
 	if detail != "" {
 		summary = fmt.Sprintf("%s (%s)", summary, detail)
 	}
@@ -376,21 +395,20 @@ func NewRequiredMissingError(p OptionalPillar, detail string) *ux.FixForwardErro
 		Tool:           "fabrial",
 		Code:           "FABRIAL_REQUIRED_PILLAR_MISSING",
 		Summary:        summary,
-		RemediationCmd: fmt.Sprintf("Install verified bonjoski %s on a trusted PATH directory or set %s: false in fabrial.yaml", bin, field),
-		WhyOneLiner:    fmt.Sprintf("fabrial.yaml requires %s (%s: true), so Fabrial fails closed instead of silently downgrading protection.", name, field),
-		DeepWhy:        fmt.Sprintf("When %s: true is declared in fabrial.yaml, Fabrial enforces fail-closed execution (exit 126) if a verified bonjoski %s binary (matching Go buildinfo, filesystem/UID hygiene, and any pinned SHA-256 digest) is absent.", field, bin),
-		References:     []string{"docs/use-cases/07-optional-pillar-discovery.md"},
+		RemediationCmd: fmt.Sprintf("Install verified bonjoski %s on a trusted PATH directory (e.g. brew install bonjoski/tap/%s)", bin, bin),
+		WhyOneLiner:    fmt.Sprintf("fabrial.yaml pins %s in pillar_digests, so Fabrial fails closed instead of silently downgrading protection.", name),
+		DeepWhy:        fmt.Sprintf("When %s is pinned in fabrial.yaml pillar_digests, Fabrial enforces fail-closed execution (exit 126) if a verified bonjoski %s binary (matching Go buildinfo, filesystem/UID hygiene, and the pinned SHA-256 digest) is absent.", bin, bin),
+		References:     []string{"README.md"},
 		ExitCode:       ExitCodeRequiredMissing,
 	}
 }
 
 // NewRequiredUnhealthyError constructs a calm UB-CLI-v2 FixForwardError (exit 126) for an
-// unhealthy/offline required optional pillar.
-func NewRequiredUnhealthyError(p OptionalPillar, detail string) *ux.FixForwardError {
+// unhealthy/offline required pillar.
+func NewRequiredUnhealthyError(p Pillar, detail string) *ux.FixForwardError {
 	name := p.DisplayName()
 	bin := string(p)
-	field := p.ConfigField()
-	summary := fmt.Sprintf("Required pillar %s is unhealthy/offline while %s: true is set", name, field)
+	summary := fmt.Sprintf("Required pillar %s is unhealthy/offline", name)
 	if detail != "" {
 		summary = fmt.Sprintf("%s: %s", summary, detail)
 	}
@@ -399,9 +417,9 @@ func NewRequiredUnhealthyError(p OptionalPillar, detail string) *ux.FixForwardEr
 		Code:           "FABRIAL_REQUIRED_PILLAR_UNHEALTHY",
 		Summary:        summary,
 		RemediationCmd: fmt.Sprintf("fabrial doctor --fix %s", bin),
-		WhyOneLiner:    fmt.Sprintf("fabrial.yaml mandates %s (%s: true); execution halts fail-closed until %s is healthy.", name, field, name),
-		DeepWhy:        fmt.Sprintf("When %s: true is active, an offline or degraded %s daemon is treated as a hard security boundary violation (exit 126) rather than silently bypassed.", field, name),
-		References:     []string{"docs/use-cases/07-optional-pillar-discovery.md"},
+		WhyOneLiner:    fmt.Sprintf("fabrial.yaml mandates %s; execution halts fail-closed until %s is healthy.", name, name),
+		DeepWhy:        fmt.Sprintf("An offline or degraded required %s daemon is treated as a hard security boundary violation (exit 126) rather than silently bypassed.", name),
+		References:     []string{"README.md"},
 		ExitCode:       ExitCodeRequiredMissing,
 	}
 }

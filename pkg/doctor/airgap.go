@@ -94,7 +94,7 @@ type airgapToolSpec struct {
 	Optional    bool
 }
 
-// canonicalAirgapTools defines the ordered offline probe specs for the local toolchain.
+// canonicalAirgapTools defines the ordered offline probe specs for the local public toolchain.
 var canonicalAirgapTools = []airgapToolSpec{
 	{Tool: "airlock", OfflineArgs: []string{"version"}},
 	{Tool: "aegisbox", OfflineArgs: []string{"version"}},
@@ -104,8 +104,8 @@ var canonicalAirgapTools = []airgapToolSpec{
 	{Tool: "coppermind", OfflineArgs: []string{"version"}},
 	{Tool: "locksmith", OfflineArgs: []string{"version"}},
 	{Tool: "soulcaster", OfflineArgs: []string{"--version"}},
-	{Tool: "halfshard", OfflineArgs: []string{"version"}, Optional: true},
-	{Tool: "stormcage", OfflineArgs: []string{"version"}, Optional: true},
+	{Tool: "tinmind", OfflineArgs: []string{"version"}},
+	{Tool: "oathgate", OfflineArgs: []string{"version"}},
 }
 
 // limitedBuffer caps memory captured from child stdout/stderr streams.
@@ -235,11 +235,7 @@ func defaultAirgapCommandRunner(maxBytes int64) AirgapCommandRunner {
 // binaries inside an airlock --airgap (network-denied) jail (when airlock is available) with
 // proxy environment variables cleared and FABRIAL_AIRGAP=1 set.
 //
-// It strictly honors the 3-State optional pillar contract:
-//   - State 1 (absent & unrequired): optional pillars are omitted completely.
-//   - State 2 (installed): optional pillars are discovered and probed.
-//   - State 3 (required & missing/invalid): recorded as failed with Required=true and returns
-//     a *ux.FixForwardError (exit 126) alongside the report.
+// Any pillar explicitly pinned in fabrial.yaml pillar_digests is verified fail-closed (exit 126).
 func RunAirgapAudit(ctx context.Context, opts AirgapAuditOptions) (*AirgapAuditReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -302,19 +298,11 @@ func RunAirgapAudit(ctx context.Context, opts AirgapAuditOptions) (*AirgapAuditR
 
 	if !opts.OnlyExtraTargets {
 		for _, spec := range canonicalAirgapTools {
-			if spec.Optional {
-				opt, ok := pillars.IsOptionalPillar(spec.Tool)
-				if !ok {
-					continue
-				}
-				res := resolver.Resolve(opt, req)
-				switch res.State {
-				case pillars.StateAbsent:
-					// State 1: completely invisible.
-					continue
-				case pillars.StateRequiredMissing:
-					// State 3: fail closed (exit 126).
-					detail := fmt.Sprintf("REQUIRED by fabrial.yaml (%s: true), but verified %s binary not found on trusted PATH", opt.ConfigField(), spec.Tool)
+			p := pillars.Pillar(spec.Tool)
+			if req.HasPolicyPin(p) {
+				res := resolver.Resolve(p, req)
+				if res.State == pillars.StateRequiredMissing {
+					detail := fmt.Sprintf("REQUIRED by fabrial.yaml pillar_digests, but verified %s binary not found on trusted PATH", spec.Tool)
 					if res.Err != nil {
 						detail = res.Err.Error()
 					}
@@ -333,19 +321,20 @@ func RunAirgapAudit(ctx context.Context, opts AirgapAuditOptions) (*AirgapAuditR
 						if errors.As(res.Err, &ffe) && ffe != nil {
 							requiredErr = ffe
 						} else {
-							requiredErr = pillars.NewRequiredMissingError(opt, detail)
+							requiredErr = pillars.NewRequiredMissingError(p, detail)
 						}
 					}
-				case pillars.StateInstalled:
+					continue
+				}
+				if res.State == pillars.StateInstalled {
 					targets = append(targets, AirgapProbeTarget{
 						Tool:        spec.Tool,
 						BinaryPath:  res.BinaryPath,
 						OfflineArgs: append([]string(nil), spec.OfflineArgs...),
-						Optional:    true,
-						Required:    res.Required,
+						Required:    true,
 					})
+					continue
 				}
-				continue
 			}
 
 			bin, err := lookupFn(spec.Tool)

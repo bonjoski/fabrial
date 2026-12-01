@@ -61,8 +61,6 @@ type ExecutionOptions struct {
 	Airgap        bool
 	Net           bool
 	NoAttestation bool
-	Halfshard     bool
-	Shield        bool // Deprecated alias for Halfshard.
 	Quiet         bool
 	DryRun        bool
 	Dir           string
@@ -224,9 +222,6 @@ func ParseArgs(args []string) (*ExecutionOptions, []string, error) {
 
 		case arg == "--no-attestation" || arg == "-no-attestation":
 			opts.NoAttestation = true
-
-		case arg == "--halfshard" || arg == "-halfshard" || arg == "--shield" || arg == "-shield":
-			opts.Halfshard = true
 
 		case arg == "--quiet" || arg == "-quiet" || arg == "-q":
 			opts.Quiet = true
@@ -481,44 +476,17 @@ func Route(opts *ExecutionOptions, cmdArgs []string) (*Decision, error) {
 		}
 	}
 
-	// 3-State Optional Pillar enforcement (Halfshard & Stormcage).
-	// State 3 (explicitly required in fabrial.yaml but missing on PATH) MUST fail closed (exit 126).
+	// Enforce cryptographic pillar digest pinning (when pillar_digests or trust pins are configured).
 	pillarResolver := opts.PillarResolver
 	if pillarResolver == nil {
 		pillarResolver = pillars.DefaultResolver()
 	}
 	pillarReq := pillars.RequirementsFromPolicy(pol)
-	halfshardRes := pillarResolver.ResolveHalfshard(pillarReq)
-	if halfshardRes.State == pillars.StateRequiredMissing {
-		return nil, halfshardRes.Err
-	}
-	stormcageRes := pillarResolver.ResolveStormcage(pillarReq)
-	if stormcageRes.State == pillars.StateRequiredMissing {
-		return nil, stormcageRes.Err
+	if err := pillarResolver.EnforceRequired(pillarReq); err != nil {
+		return nil, err
 	}
 
-	// Halfshard in-flight secret wire guard environment injection
-	halfshardCfg := pol.GetHalfshardConfig()
-	halfshardFlag := opts.Halfshard || opts.Shield
-	halfshardExplicit := halfshardFlag || pol.IsHalfshardRequired() || (pol.Halfshard != nil && pol.Halfshard.Enabled) || (pol.Shield != nil && pol.Shield.Enabled)
-	halfshardActive := halfshardRes.IsActive()
-	halfshardEnvOverride := os.Getenv("HALFSHARD_PROXY_ADDR") != "" || os.Getenv("SHIELD_PROXY_ADDR") != ""
 	var injectedEnv []string
-	if (halfshardActive || halfshardExplicit || halfshardEnvOverride) && (opts.Net || halfshardFlag || (halfshardActive && halfshardCfg.Enabled && halfshardCfg.AutoInjectEnv && opts.Net)) {
-		if addr, ok := DetectHalfshardProxy(halfshardCfg.ProxyAddr); ok {
-			injectedEnv = append(injectedEnv,
-				"HTTP_PROXY=http://"+addr,
-				"HTTPS_PROXY=http://"+addr,
-				"http_proxy=http://"+addr,
-				"https_proxy=http://"+addr,
-				"SOVEREIGN_HALFSHARD_ACTIVE=1",
-			)
-		} else if pol.IsHalfshardRequired() && (opts.Net || halfshardFlag) {
-			return nil, pillars.NewRequiredUnhealthyError(pillars.Halfshard, "wire guard proxy offline (fail-closed)")
-		} else if (halfshardExplicit || halfshardActive) && halfshardCfg.FailClosed && (opts.Net || halfshardFlag) {
-			return nil, errors.New("Halfshard wire guard proxy offline and fail-closed is active; execution halted to prevent credential leakage")
-		}
-	}
 
 	// Conjoiner DPoP subagent task binding
 	if opts.SubagentTask != "" {
@@ -792,41 +760,4 @@ func isBuildCommand(cmdArgs []string) bool {
 	}
 
 	return false
-}
-
-// DetectHalfshardProxy checks if Halfshard local proxy is listening on HALFSHARD_PROXY_ADDR
-// (with fallback to deprecated SHIELD_PROXY_ADDR), preferred addrs, 127.0.0.1:8443, or 127.0.0.1:8080.
-func DetectHalfshardProxy(preferred ...string) (string, bool) {
-	for _, envKey := range []string{"HALFSHARD_PROXY_ADDR", "SHIELD_PROXY_ADDR"} {
-		if s := os.Getenv(envKey); s != "" {
-			if conn, err := net.DialTimeout("tcp", s, 150*time.Millisecond); err == nil {
-				_ = conn.Close()
-				return s, true
-			}
-		}
-	}
-	var candidates []string
-	hasPreferred := false
-	for _, p := range preferred {
-		if p != "" {
-			candidates = append(candidates, p)
-			hasPreferred = true
-		}
-	}
-	if !hasPreferred {
-		candidates = append(candidates, "127.0.0.1:8443", "127.0.0.1:8080")
-	}
-	for _, addr := range candidates {
-		conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return addr, true
-		}
-	}
-	return "", false
-}
-
-// DetectShieldProxy is a deprecated alias for DetectHalfshardProxy.
-func DetectShieldProxy(preferred ...string) (string, bool) {
-	return DetectHalfshardProxy(preferred...)
 }

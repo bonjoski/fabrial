@@ -28,7 +28,7 @@ type LoginOptions struct {
 	Insecure     bool
 }
 
-// NewTLSConfig returns the TLS client configuration for Stoneward control plane connections.
+// NewTLSConfig returns the TLS client configuration for Fabrial control plane connections.
 // When insecure is false (the default), strict X.509 verification and TLS 1.3 minimum are enforced.
 func NewTLSConfig(insecure bool) *tls.Config {
 	if insecure {
@@ -42,7 +42,7 @@ func NewTLSConfig(insecure bool) *tls.Config {
 	}
 }
 
-// Login authenticates Fabrial against the Stoneward cloud control plane,
+// Login authenticates Fabrial against the control plane,
 // pulls down the latest signed policy bundle, and persists credentials.
 func Login(ctx context.Context, opts LoginOptions) (*FabrialAuthContext, *PolicyBundle, *ToolchainPolicies, error) {
 	serverURL := strings.TrimRight(opts.ServerURL, "/")
@@ -145,7 +145,7 @@ func Login(ctx context.Context, opts LoginOptions) (*FabrialAuthContext, *Policy
 
 	// 2. Locksmith Hardware Enclave Storage with Biometric Amortization
 	if opts.UseLocksmith {
-		lockKey := "stoneward_agent_token"
+		lockKey := "fabrial_agent_token"
 		if err := StoreLocksmithSecret(lockKey, rawToken); err == nil {
 			authCtx.TokenStorage = "locksmith"
 			authCtx.LocksmithKey = lockKey
@@ -261,7 +261,7 @@ func Register(ctx context.Context, opts LoginOptions) (*FabrialAuthContext, *Pol
 
 	// Locksmith Hardware Enclave Storage with Biometric Amortization
 	if opts.UseLocksmith {
-		lockKey := "stoneward_agent_token"
+		lockKey := "fabrial_agent_token"
 		if err := StoreLocksmithSecret(lockKey, rawToken); err == nil {
 			authCtx.TokenStorage = "locksmith"
 			authCtx.LocksmithKey = lockKey

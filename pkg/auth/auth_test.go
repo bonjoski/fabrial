@@ -22,9 +22,8 @@ func TestAuth_LoginStatusLogout(t *testing.T) {
 	t.Setenv("FABRIAL_AUTH_FILE", authFile)
 	t.Setenv("FABRIAL_POLICY_FILE", policyFile)
 	t.Setenv("FABRIAL_AUTH_TOKEN", "")
-	t.Setenv("STONEWARD_TOKEN", "")
 
-	// 1. Setup mock Stoneward server
+	// 1. Setup mock control plane server
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("failed to generate key pair: %v", err)
@@ -60,7 +59,7 @@ func TestAuth_LoginStatusLogout(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"status": "authenticated",
-				"token":  "stnw_live_test_token_abc123",
+				"token":  "fab_live_test_token_abc123",
 				"user": map[string]interface{}{
 					"user_id":   "user-101",
 					"tenant_id": "tenant-bonjo",
@@ -99,7 +98,7 @@ func TestAuth_LoginStatusLogout(t *testing.T) {
 		t.Fatalf("Login failed: %v", err)
 	}
 
-	if authCtx.Token != "stnw_live_test_token_abc123" {
+	if authCtx.Token != "fab_live_test_token_abc123" {
 		t.Fatalf("unexpected token: %s", authCtx.Token)
 	}
 	if authCtx.TenantID != "tenant-bonjo" {
@@ -124,15 +123,12 @@ func TestAuth_LoginStatusLogout(t *testing.T) {
 		t.Fatalf("unexpected status bundle: %s", statusBundle.TenantID)
 	}
 
-	// 5. Verify PANW Safe Harbor compliance: ambient session env must NOT inject STONEWARD_* cloud vars
+	// 5. Verify 100% Local Safe Harbor compliance: ambient session env must NOT inject control plane vars
 	env := session.BuildEnvironment("master-1", "", "token-1", "", "")
-	for k := range env {
-		if len(k) >= 10 && k[:10] == "STONEWARD_" {
-			t.Fatalf("PANW Safe Harbor violation: BuildEnvironment exported cloud var %s", k)
+	for _, forbidden := range []string{"FABRIAL_AUTH_TOKEN", "FABRIAL_SERVER_URL", "FABRIAL_TENANT_ID", "FABRIAL_USER_ID"} {
+		if _, exists := env[forbidden]; exists {
+			t.Fatalf("Local Safe Harbor violation: BuildEnvironment exported control plane var %s", forbidden)
 		}
-	}
-	if _, exists := env["FABRIAL_AUTH_TOKEN"]; exists {
-		t.Fatalf("PANW Safe Harbor violation: BuildEnvironment exported FABRIAL_AUTH_TOKEN")
 	}
 
 	// 6. Test Policy Pull

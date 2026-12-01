@@ -102,10 +102,10 @@ func TestFixer_FormatFixTable(t *testing.T) {
 			Details:     "/path/to/sock",
 		},
 		{
-			Pillar:      PillarHalfshard,
-			Description: "Started wire guard proxy daemon",
+			Pillar:      PillarArgus,
+			Description: "Started resident Argus SIEM killswitch bus daemon",
 			Success:     true,
-			Details:     "127.0.0.1:8443",
+			Details:     "/path/to/argus.sock",
 		},
 	}
 
@@ -113,7 +113,7 @@ func TestFixer_FormatFixTable(t *testing.T) {
 	if !strings.Contains(tbl, "Fabrial Sovereign Security Fabric — Remediation Actions") {
 		t.Fatalf("missing table header: %s", tbl)
 	}
-	if !strings.Contains(tbl, "Locksmith") || !strings.Contains(tbl, "Halfshard") {
+	if !strings.Contains(tbl, "Locksmith") || !strings.Contains(tbl, "Argus") {
 		t.Fatalf("missing expected pillars in fix table: %s", tbl)
 	}
 
@@ -137,46 +137,32 @@ func TestFixer_DaemonManagerInteraction(t *testing.T) {
 	_ = actions
 }
 
-func TestFixer_OptionalPillars_State1AndState3(t *testing.T) {
+func TestFixer_PinnedPillarMissing_FailClosed(t *testing.T) {
 	ctx := context.Background()
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 
-	// State 1: halfshard absent & unrequired -> FixPillar("Halfshard") skips cleanly without creating ~/.halfshard
 	emptyBin := t.TempDir()
 	workDir := t.TempDir()
+	digest := strings.Repeat("a", 64)
+	if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\npillar_digests:\n  argus: \""+digest+"\"\n"), 0644); err != nil {
+		t.Fatalf("write fabrial.yaml: %v", err)
+	}
+
 	inspector := NewInspector(100 * time.Millisecond)
-	inspector.Resolver = &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}
+	inspector.Resolver = &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}
 	dm := newMockDaemonManager()
 	fixer := NewFixer(inspector, dm, workDir)
 
-	actions, rep := fixer.FixPillar(ctx, PillarHalfshard)
-	if rep.Status != StatusOptional {
-		t.Fatalf("State 1: expected StatusOptional for explicit FixPillar(Halfshard), got %+v", rep)
+	actions, rep := fixer.FixPillar(ctx, PillarArgus)
+	if rep.Status != StatusOffline || !rep.Required {
+		t.Fatalf("expected StatusOffline+Required, got %+v", rep)
 	}
-	if len(actions) != 1 || !actions[0].Success {
-		t.Fatalf("State 1: expected single clean skip action, got %+v", actions)
+	if len(actions) == 0 || actions[0].Success {
+		t.Fatalf("expected failing action, got %+v", actions)
 	}
-	if _, err := os.Stat(filepath.Join(homeDir, ".halfshard")); !os.IsNotExist(err) {
-		t.Fatalf("State 1: FixPillar must not create ~/.halfshard when Halfshard is absent")
-	}
-	if dm.started["halfshard"] {
-		t.Fatalf("State 1: FixPillar must not attempt to start Halfshard daemon")
-	}
-
-	// State 3: require_halfshard: true & missing binary -> FixPillar fails closed with Required=true
-	if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\nrequire_halfshard: true\n"), 0644); err != nil {
-		t.Fatalf("write fabrial.yaml: %v", err)
-	}
-	actions3, rep3 := fixer.FixPillar(ctx, PillarHalfshard)
-	if rep3.Status != StatusOffline || !rep3.Required {
-		t.Fatalf("State 3: expected StatusOffline+Required, got %+v", rep3)
-	}
-	if len(actions3) == 0 || actions3[0].Success {
-		t.Fatalf("State 3: expected failing action, got %+v", actions3)
-	}
-	ffe := CheckRequiredHealth([]PillarHealth{rep3})
+	ffe := CheckRequiredHealth([]PillarHealth{rep})
 	if ffe == nil || ffe.ExitCode != pillars.ExitCodeRequiredMissing {
-		t.Fatalf("State 3: expected CheckRequiredHealth exit 126, got %v", ffe)
+		t.Fatalf("expected CheckRequiredHealth exit 126, got %v", ffe)
 	}
 }

@@ -137,55 +137,6 @@ type AttestationConfig struct {
 	OutputProvenance string   `yaml:"output_provenance,omitempty" json:"output_provenance,omitempty"`
 }
 
-// HalfshardConfig configures client-side secret redaction and egress wire guard (Halfshard).
-type HalfshardConfig struct {
-	Enabled               bool    `yaml:"enabled" json:"enabled"`
-	ProxyAddr             string  `yaml:"proxy_addr,omitempty" json:"proxy_addr,omitempty"`
-	AutoInjectEnv         bool    `yaml:"auto_inject_env,omitempty" json:"auto_inject_env,omitempty"`
-	FailClosed            bool    `yaml:"fail_closed,omitempty" json:"fail_closed,omitempty"`
-	EntropyThreshold      float64 `yaml:"entropy_threshold,omitempty" json:"entropy_threshold,omitempty"`
-	StripUnicodeSmuggling bool    `yaml:"strip_unicode_smuggling,omitempty" json:"strip_unicode_smuggling,omitempty"`
-}
-
-// ShieldConfig is a deprecated type alias preserved for backward compatibility.
-type ShieldConfig = HalfshardConfig
-
-// UnmarshalYAML defaults HalfshardConfig.FailClosed to true unless explicitly set to false in YAML.
-func (s *HalfshardConfig) UnmarshalYAML(value *yaml.Node) error {
-	type rawHalfshardConfig struct {
-		Enabled               bool    `yaml:"enabled"`
-		ProxyAddr             string  `yaml:"proxy_addr"`
-		AutoInjectEnv         bool    `yaml:"auto_inject_env"`
-		FailClosed            *bool   `yaml:"fail_closed"`
-		EntropyThreshold      float64 `yaml:"entropy_threshold"`
-		StripUnicodeSmuggling bool    `yaml:"strip_unicode_smuggling"`
-	}
-	var raw rawHalfshardConfig
-	if err := value.Decode(&raw); err != nil {
-		return err
-	}
-	s.Enabled = raw.Enabled
-	s.ProxyAddr = raw.ProxyAddr
-	s.AutoInjectEnv = raw.AutoInjectEnv
-	if raw.FailClosed != nil {
-		s.FailClosed = *raw.FailClosed
-	} else {
-		s.FailClosed = true
-	}
-	s.EntropyThreshold = raw.EntropyThreshold
-	s.StripUnicodeSmuggling = raw.StripUnicodeSmuggling
-	return nil
-}
-
-// FirewallConfig configures prompt context and memory injection defense (Stormcage).
-type FirewallConfig struct {
-	Enabled           bool   `yaml:"enabled" json:"enabled"`
-	Engine            string `yaml:"engine,omitempty" json:"engine,omitempty"`
-	EnforceTaint      bool   `yaml:"enforce_taint,omitempty" json:"enforce_taint,omitempty"`
-	CacheVerdicts     bool   `yaml:"cache_verdicts,omitempty" json:"cache_verdicts,omitempty"`
-	RedactOnInjection bool   `yaml:"redact_on_injection,omitempty" json:"redact_on_injection,omitempty"`
-}
-
 // IAMConfig configures agentic non-human identity and DPoP token attenuation (Conjoiner).
 type IAMConfig struct {
 	Enabled                     bool   `yaml:"enabled" json:"enabled"`
@@ -209,9 +160,6 @@ type Policy struct {
 	Version             string             `yaml:"version" json:"version"`
 	Name                string             `yaml:"name,omitempty" json:"name,omitempty"`
 	DefaultTier         Tier               `yaml:"default_tier,omitempty" json:"default_tier,omitempty"`
-	RequireHalfshard    bool               `yaml:"require_halfshard,omitempty" json:"require_halfshard,omitempty"`
-	RequireShield       bool               `yaml:"require_shield,omitempty" json:"require_shield,omitempty"` // Deprecated monotonic alias for RequireHalfshard.
-	RequireStormcage    bool               `yaml:"require_stormcage,omitempty" json:"require_stormcage,omitempty"`
 	StrictPillarPinning bool               `yaml:"strict_pillar_pinning,omitempty" json:"strict_pillar_pinning,omitempty"`
 	PillarDigests       map[string]string  `yaml:"pillar_digests,omitempty" json:"pillar_digests,omitempty"`
 	Tier1               TierDefinition     `yaml:"tier1,omitempty" json:"tier1,omitempty"`
@@ -219,27 +167,8 @@ type Policy struct {
 	Routing             *RoutingConfig     `yaml:"routing,omitempty" json:"routing,omitempty"`
 	Rules               []Rule             `yaml:"rules,omitempty" json:"rules,omitempty"`
 	Attestation         *AttestationConfig `yaml:"attestation,omitempty" json:"attestation,omitempty"`
-	Halfshard           *HalfshardConfig   `yaml:"halfshard,omitempty" json:"halfshard,omitempty"`
-	Shield              *HalfshardConfig   `yaml:"shield,omitempty" json:"shield,omitempty"` // Deprecated alias for Halfshard.
-	Firewall            *FirewallConfig    `yaml:"firewall,omitempty" json:"firewall,omitempty"`
 	IAM                 *IAMConfig         `yaml:"iam,omitempty" json:"iam,omitempty"`
 	SupplyChain         *SupplyChainConfig `yaml:"supply_chain,omitempty" json:"supply_chain,omitempty"`
-}
-
-// IsHalfshardRequired reports whether the policy explicitly mandates Halfshard (fail-closed if absent),
-// monotonically honoring the deprecated require_shield alias so legacy hardened repos never fail open.
-func (p *Policy) IsHalfshardRequired() bool {
-	return p != nil && (p.RequireHalfshard || p.RequireShield)
-}
-
-// IsShieldRequired is a deprecated alias for IsHalfshardRequired.
-func (p *Policy) IsShieldRequired() bool {
-	return p.IsHalfshardRequired()
-}
-
-// IsStormcageRequired reports whether the policy explicitly mandates Stormcage (fail-closed if absent).
-func (p *Policy) IsStormcageRequired() bool {
-	return p != nil && p.RequireStormcage
 }
 
 // GetDefaultTier returns the configured default tier or Tier1 if unspecified.
@@ -633,20 +562,6 @@ func DefaultPolicy() *Policy {
 			EmitSLSA:         true,
 			OutputProvenance: ".intoto.jsonl",
 		},
-		Halfshard: &HalfshardConfig{
-			Enabled:          true,
-			ProxyAddr:        "127.0.0.1:8443",
-			AutoInjectEnv:    true,
-			FailClosed:       true,
-			EntropyThreshold: 4.2,
-		},
-		Firewall: &FirewallConfig{
-			Enabled:           true,
-			Engine:            "stormcage",
-			EnforceTaint:      true,
-			CacheVerdicts:     true,
-			RedactOnInjection: true,
-		},
 		IAM: &IAMConfig{
 			Enabled:                     true,
 			Broker:                      "conjoiner",
@@ -699,36 +614,6 @@ func (p *Policy) ShouldAttest(cmdArgs []string) bool {
 		}
 	}
 	return false
-}
-
-// GetHalfshardConfig returns the configured Halfshard policy (falling back to deprecated Shield) or defaults if active.
-func (p *Policy) GetHalfshardConfig() *HalfshardConfig {
-	var src *HalfshardConfig
-	if p != nil {
-		if p.Halfshard != nil {
-			src = p.Halfshard
-		} else if p.Shield != nil {
-			src = p.Shield
-		}
-	}
-	if src == nil {
-		return &HalfshardConfig{
-			Enabled:       true,
-			ProxyAddr:     "127.0.0.1:8443",
-			AutoInjectEnv: true,
-			FailClosed:    true,
-		}
-	}
-	cfg := *src
-	if cfg.ProxyAddr == "" {
-		cfg.ProxyAddr = "127.0.0.1:8443"
-	}
-	return &cfg
-}
-
-// GetShieldConfig is a deprecated alias for GetHalfshardConfig.
-func (p *Policy) GetShieldConfig() *HalfshardConfig {
-	return p.GetHalfshardConfig()
 }
 
 // LoadFromFile parses a fabrial.yaml policy from an explicit file path.

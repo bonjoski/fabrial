@@ -46,7 +46,7 @@ func WithBiometricVerifier(v BiometricVerifier) ManagerOption {
 	}
 }
 
-// WithPillarResolver injects a deterministic optional-pillar resolver for 3-state discovery.
+// WithPillarResolver injects a deterministic pillar provenance resolver.
 func WithPillarResolver(r *pillars.Resolver) ManagerOption {
 	return func(sm *SessionManager) {
 		sm.pillarResolver = r
@@ -90,8 +90,8 @@ func (sm *SessionManager) activeCountLocked() int {
 
 // BeginSession initializes a master session with ambient environment and optional biometric pre-flight.
 func (sm *SessionManager) BeginSession(ctx context.Context, cfg SessionConfig) (*SessionGrant, error) {
-	// Enforce State 3 fail-closed requirements for optional pillars before allocating a session.
-	if cfg.RequireHalfshard || cfg.RequireShield || cfg.RequireStormcage {
+	// Enforce cryptographic pillar digest pins if provided before allocating a session.
+	if cfg.PillarRequirements != nil {
 		resolver := cfg.PillarResolver
 		if resolver == nil {
 			resolver = sm.pillarResolver
@@ -99,11 +99,7 @@ func (sm *SessionManager) BeginSession(ctx context.Context, cfg SessionConfig) (
 		if resolver == nil {
 			resolver = pillars.DefaultResolver()
 		}
-		if err := resolver.EnforceRequired(pillars.Requirements{
-			RequireHalfshard: cfg.RequireHalfshard || cfg.RequireShield,
-			RequireShield:    cfg.RequireShield,
-			RequireStormcage: cfg.RequireStormcage,
-		}); err != nil {
+		if err := resolver.EnforceRequired(*cfg.PillarRequirements); err != nil {
 			return nil, err
 		}
 	}
@@ -151,15 +147,7 @@ func (sm *SessionManager) BeginSession(ctx context.Context, cfg SessionConfig) (
 		scopes = []string{"read", "build", "test", "lint"}
 	}
 
-	proxyAddr := cfg.HalfshardProxyAddr
-	if proxyAddr == "" {
-		proxyAddr = cfg.ShieldProxyAddr
-	}
-	caCertPath := cfg.HalfshardCACertPath
-	if caCertPath == "" {
-		caCertPath = cfg.ShieldCACertPath
-	}
-	env := BuildEnvironmentWithWorkspace(sessionID, "", masterToken, proxyAddr, caCertPath, cfg.WorkspacePath)
+	env := BuildEnvironmentWithWorkspace(sessionID, "", masterToken, cfg.ProxyAddr, cfg.CACertPath, cfg.WorkspacePath)
 
 	grant := &SessionGrant{
 		ID:          sessionID,

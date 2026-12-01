@@ -47,10 +47,7 @@ func TestServer_HealthEndpoint(t *testing.T) {
 
 func TestServer_DoctorEndpoint(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	restore := pillars.SetDefaultLookup(pillars.StaticLookup(map[string]string{
-		"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-		"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-	}))
+	restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 	defer restore()
 
 	srv := NewServer(Config{})
@@ -76,10 +73,7 @@ func TestServer_DoctorEndpoint(t *testing.T) {
 
 func TestServer_DaemonsEndpoint(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	restore := pillars.SetDefaultLookup(pillars.StaticLookup(map[string]string{
-		"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-		"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-	}))
+	restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 	defer restore()
 
 	srv := NewServer(Config{})
@@ -98,8 +92,8 @@ func TestServer_DaemonsEndpoint(t *testing.T) {
 		t.Fatalf("failed to decode daemons json: %v", err)
 	}
 
-	if len(statuses) < 5 {
-		t.Fatalf("expected at least 5 daemons in response, got: %d", len(statuses))
+	if len(statuses) < 3 {
+		t.Fatalf("expected at least 3 daemons in response, got: %d", len(statuses))
 	}
 }
 

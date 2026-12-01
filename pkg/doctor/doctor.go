@@ -1,5 +1,5 @@
 // Package doctor implements the universal multi-pillar diagnostic engine for Fabrial.
-// It probes all 9 sovereign AI agent security tools concurrently with strict socket security verification.
+// It probes all 7 sovereign AI agent security tools concurrently with strict socket security verification.
 package doctor
 
 import (
@@ -27,9 +27,7 @@ const (
 	PillarLocksmith  PillarID = "Locksmith"
 	PillarAegisbox   PillarID = "Aegisbox"
 	PillarArgus      PillarID = "Argus"
-	PillarHalfshard  PillarID = "Halfshard"
 	PillarConjoiner  PillarID = "Conjoiner"
-	PillarStormcage  PillarID = "Stormcage"
 	PillarSoulcaster PillarID = "Soulcaster"
 	PillarBomhound   PillarID = "Bomhound"
 )
@@ -57,20 +55,18 @@ type PillarHealth struct {
 	Required   bool          `json:"required,omitempty"`
 }
 
-// CanonicalOrder defines the authoritative presentation order for all security and supply-chain tools.
+// CanonicalOrder defines the authoritative presentation order for all public security and supply-chain tools.
 var CanonicalOrder = []PillarID{
 	PillarAirlock,
 	PillarLocksmith,
 	PillarAegisbox,
 	PillarArgus,
-	PillarHalfshard,
 	PillarConjoiner,
-	PillarStormcage,
 	PillarSoulcaster,
 	PillarBomhound,
 }
 
-// CoreCanonicalOrder defines the 7 always-active public security pillars (excluding optional private pillars).
+// CoreCanonicalOrder is an alias for CanonicalOrder (all 7 public security pillars).
 var CoreCanonicalOrder = []PillarID{
 	PillarAirlock,
 	PillarLocksmith,
@@ -114,11 +110,8 @@ func NewInspector(timeout time.Duration) *Inspector {
 	return &Inspector{Timeout: timeout}
 }
 
-// InspectAll concurrently probes all active pillars and returns reports in canonical order.
-// Optional private pillars (Halfshard, Stormcage) follow the 3-State discovery contract:
-//   - State 1 (absent & unrequired): omitted completely so public users see zero noise or score degradation.
-//   - State 2 (installed on PATH): auto-discovered and probed normally.
-//   - State 3 (missing but explicitly required in fabrial.yaml): included as OFFLINE with Required=true.
+// InspectAll concurrently probes all active public pillars and returns reports in canonical order.
+// Pillars explicitly pinned in fabrial.yaml pillar_digests are verified fail-closed (Required=true).
 func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []PillarHealth {
 	var mu sync.Mutex
 	resultsMap := make(map[PillarID]PillarHealth)
@@ -126,8 +119,6 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 
 	req := in.resolveRequirements(projectDir)
 	res := in.resolver()
-	halfshardRes := res.ResolveHalfshard(req)
-	stormcageRes := res.ResolveStormcage(req)
 
 	probers := map[PillarID]func(context.Context, string) PillarHealth{
 		PillarAirlock:    in.probeAirlock,
@@ -139,19 +130,6 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 		PillarBomhound:   in.probeBomhound,
 	}
 
-	if halfshardRes.IsVisible() {
-		hr := halfshardRes
-		probers[PillarHalfshard] = func(pCtx context.Context, _ string) PillarHealth {
-			return in.probeHalfshardWithResolution(pCtx, hr)
-		}
-	}
-	if stormcageRes.IsVisible() {
-		sc := stormcageRes
-		probers[PillarStormcage] = func(pCtx context.Context, _ string) PillarHealth {
-			return in.probeStormcageWithResolution(pCtx, sc)
-		}
-	}
-
 	for pid, probeFunc := range probers {
 		wg.Add(1)
 		go func(pID PillarID, fn func(context.Context, string) PillarHealth) {
@@ -161,6 +139,18 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 
 			start := time.Now()
 			r := fn(pCtx, projectDir)
+			pName := pillars.Pillar(strings.ToLower(string(pID)))
+			if req.HasPolicyPin(pName) {
+				r.Required = true
+				pRes := res.Resolve(pName, req)
+				if pRes.State == pillars.StateRequiredMissing {
+					r.Status = StatusOffline
+					r.BinaryPath = ""
+					if pRes.Err != nil {
+						r.Details = pRes.Err.Error()
+					}
+				}
+			}
 			r.Latency = time.Since(start)
 
 			mu.Lock()
@@ -171,7 +161,7 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 
 	wg.Wait()
 
-	// Assemble canonical ordered slice (only visible pillars)
+	// Assemble canonical ordered slice
 	ordered := make([]PillarHealth, 0, len(probers))
 	for _, pid := range CanonicalOrder {
 		if r, ok := resultsMap[pid]; ok {
@@ -183,7 +173,7 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 }
 
 // CheckRequiredHealth inspects diagnostic results and returns a calm UB-CLI-v2 FixForwardError
-// (exit 126) if any explicitly required optional pillar is missing or unhealthy.
+// (exit 126) if any explicitly pinned/required pillar is missing or unhealthy.
 func CheckRequiredHealth(results []PillarHealth) *ux.FixForwardError {
 	for _, r := range results {
 		if !r.Required {
@@ -192,14 +182,14 @@ func CheckRequiredHealth(results []PillarHealth) *ux.FixForwardError {
 		if r.Status != StatusOffline && r.Status != StatusDegraded {
 			continue
 		}
-		opt, ok := pillars.IsOptionalPillar(string(r.Pillar))
+		p, ok := pillars.IsKnownPillar(string(r.Pillar))
 		if !ok {
 			continue
 		}
 		if r.BinaryPath == "" {
-			return pillars.NewRequiredMissingError(opt, r.Details)
+			return pillars.NewRequiredMissingError(p, r.Details)
 		}
-		return pillars.NewRequiredUnhealthyError(opt, r.Details)
+		return pillars.NewRequiredUnhealthyError(p, r.Details)
 	}
 	return nil
 }
@@ -403,55 +393,6 @@ func (in *Inspector) probeArgus(ctx context.Context, _ string) PillarHealth {
 	}
 }
 
-func (in *Inspector) probeHalfshardWithResolution(_ context.Context, res pillars.Resolution) PillarHealth {
-	if res.State == pillars.StateRequiredMissing {
-		return PillarHealth{
-			Pillar:   PillarHalfshard,
-			Role:     "Secret Redaction & Fail-Closed Wire Guard",
-			Status:   StatusOffline,
-			Details:  "REQUIRED by fabrial.yaml (require_halfshard: true), but halfshard binary not found on PATH",
-			Required: true,
-		}
-	}
-
-	bin := res.BinaryPath
-	proxyAddr, proxyOnline := router.DetectHalfshardProxy()
-
-	if proxyOnline {
-		details := fmt.Sprintf("Wire guard proxy active on %s", proxyAddr)
-		if bin != "" {
-			details = fmt.Sprintf("Wire guard proxy active on %s (binary at %s)", proxyAddr, bin)
-		}
-		return PillarHealth{
-			Pillar:     PillarHalfshard,
-			Role:       "Secret Redaction & Fail-Closed Wire Guard",
-			Status:     StatusOnline,
-			Details:    details,
-			BinaryPath: bin,
-			Required:   res.Required,
-		}
-	}
-
-	if bin != "" {
-		return PillarHealth{
-			Pillar:     PillarHalfshard,
-			Role:       "Secret Redaction & Fail-Closed Wire Guard",
-			Status:     StatusDegraded,
-			Details:    fmt.Sprintf("Available at %s (proxy offline; run 'fabrial daemon start' or 'halfshard proxy')", bin),
-			BinaryPath: bin,
-			Required:   res.Required,
-		}
-	}
-
-	return PillarHealth{
-		Pillar:   PillarHalfshard,
-		Role:     "Secret Redaction & Fail-Closed Wire Guard",
-		Status:   StatusOffline,
-		Details:  "halfshard binary not found on PATH",
-		Required: res.Required,
-	}
-}
-
 func (in *Inspector) probeConjoiner(ctx context.Context, _ string) PillarHealth {
 	bin, binErr := router.FindExecutable("conjoiner")
 	sock := ResolveConjoinerSocketPath()
@@ -499,57 +440,6 @@ func (in *Inspector) probeConjoiner(ctx context.Context, _ string) PillarHealth 
 		Status:     StatusOffline,
 		Details:    "conjoiner binary not found on PATH",
 		SocketPath: sock,
-	}
-}
-
-func (in *Inspector) probeStormcageWithResolution(ctx context.Context, res pillars.Resolution) PillarHealth {
-	if res.State == pillars.StateRequiredMissing {
-		return PillarHealth{
-			Pillar:   PillarStormcage,
-			Role:     "Context & Memory Prompt Firewall",
-			Status:   StatusOffline,
-			Details:  "REQUIRED by fabrial.yaml (require_stormcage: true), but stormcage binary not found on PATH",
-			Required: true,
-		}
-	}
-
-	bin := res.BinaryPath
-
-	// Check if daemon is active on 127.0.0.1:8088
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:8088")
-	if err == nil {
-		_ = conn.Close()
-		details := "Context firewall daemon active on 127.0.0.1:8088"
-		if bin != "" {
-			details = fmt.Sprintf("Context firewall daemon active on 127.0.0.1:8088 (binary at %s)", bin)
-		}
-		return PillarHealth{
-			Pillar:     PillarStormcage,
-			Role:       "Context & Memory Prompt Firewall",
-			Status:     StatusOnline,
-			Details:    details,
-			BinaryPath: bin,
-			Required:   res.Required,
-		}
-	}
-
-	if bin != "" {
-		return PillarHealth{
-			Pillar:     PillarStormcage,
-			Role:       "Context & Memory Prompt Firewall",
-			Status:     StatusReady,
-			Details:    fmt.Sprintf("Available at %s (inline sanitizer & AST normalizer ready)", bin),
-			BinaryPath: bin,
-			Required:   res.Required,
-		}
-	}
-
-	return PillarHealth{
-		Pillar:   PillarStormcage,
-		Role:     "Context & Memory Prompt Firewall",
-		Status:   StatusOffline,
-		Details:  "stormcage binary not found on PATH",
-		Required: res.Required,
 	}
 }
 

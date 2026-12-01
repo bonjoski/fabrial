@@ -4,8 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
 
 // TestAdversarial_FAB02_WrapperAndDualUseBypassDefenses tests recursive unwrapping,
@@ -119,33 +117,5 @@ func TestAdversarial_FAB08_GitWorktreeFileStopsPolicyTraversal(t *testing.T) {
 	}
 	if found != "" {
 		t.Fatalf("FAIL-OPEN (FAB-08): FindPolicyFile escaped git worktree boundary and loaded %s!", found)
-	}
-}
-
-// TestAdversarial_FAB09_HalfshardFailClosedByDefault verifies that Halfshard.FailClosed defaults to true
-// in DefaultPolicy(), GetHalfshardConfig(), and YAML policies omitting fail_closed (including legacy shield block).
-func TestAdversarial_FAB09_HalfshardFailClosedByDefault(t *testing.T) {
-	if !DefaultPolicy().GetHalfshardConfig().FailClosed {
-		t.Fatal("FAIL-OPEN (FAB-09): DefaultPolicy().Halfshard.FailClosed is false")
-	}
-	emptyPol := &Policy{Version: "1"}
-	if !emptyPol.GetHalfshardConfig().FailClosed {
-		t.Fatal("FAIL-OPEN (FAB-09): empty Policy.GetHalfshardConfig().FailClosed is false")
-	}
-
-	var parsed Policy
-	if err := yaml.Unmarshal([]byte("version: \"2\"\nhalfshard:\n  enabled: true\n"), &parsed); err != nil {
-		t.Fatalf("yaml unmarshal failed: %v", err)
-	}
-	if !parsed.GetHalfshardConfig().FailClosed {
-		t.Fatal("FAIL-OPEN (FAB-09): YAML halfshard block omitting fail_closed defaulted to false")
-	}
-
-	var legacy Policy
-	if err := yaml.Unmarshal([]byte("version: \"2\"\nshield:\n  enabled: true\n"), &legacy); err != nil {
-		t.Fatalf("yaml unmarshal legacy shield failed: %v", err)
-	}
-	if !legacy.GetHalfshardConfig().FailClosed {
-		t.Fatal("FAIL-OPEN (FAB-09): legacy YAML shield block omitting fail_closed defaulted to false")
 	}
 }

@@ -60,7 +60,7 @@ type FabrialAuthContext struct {
 	ServerURL          string    `json:"server_url"`
 	AuthorityPublicKey string    `json:"authority_public_key,omitempty"`
 	TokenStorage       string    `json:"token_storage,omitempty"` // "locksmith" or "file"
-	LocksmithKey       string    `json:"locksmith_key,omitempty"`  // e.g. "stoneward_agent_token"
+	LocksmithKey       string    `json:"locksmith_key,omitempty"`  // e.g. "fabrial_agent_token"
 	CreatedAt          time.Time `json:"created_at"`
 	ExpiresAt          time.Time `json:"expires_at"`
 }
@@ -93,7 +93,7 @@ func (a *FabrialAuthContext) ResolveToken() (string, error) {
 	if a.TokenStorage == "locksmith" || a.LocksmithKey != "" {
 		key := a.LocksmithKey
 		if key == "" {
-			key = "stoneward_agent_token"
+			key = "fabrial_agent_token"
 		}
 
 		// 1. Check in-memory amortization cache (<15μs, zero Touch ID prompts)
@@ -139,26 +139,23 @@ func GetFabrialAuthPath() string {
 func LoadFabrialAuth() (*FabrialAuthContext, error) {
 	// 1. Ambient Environment Variables (e.g. injected into child subagents or CI)
 	envToken := os.Getenv("FABRIAL_AUTH_TOKEN")
-	if envToken == "" {
-		envToken = os.Getenv("STONEWARD_TOKEN")
-	}
 	if envToken != "" {
-		serverURL := os.Getenv("STONEWARD_SERVER_URL")
+		serverURL := os.Getenv("FABRIAL_SERVER_URL")
 		if serverURL == "" {
 			serverURL = "https://localhost:9443"
 		}
-		tenantID := os.Getenv("STONEWARD_TENANT_ID")
+		tenantID := os.Getenv("FABRIAL_TENANT_ID")
 		if tenantID == "" {
 			tenantID = "bonjo-prod"
 		}
-		userID := os.Getenv("STONEWARD_USER_ID")
+		userID := os.Getenv("FABRIAL_USER_ID")
 
 		auth := &FabrialAuthContext{
 			Token:              envToken,
 			TenantID:           tenantID,
 			UserID:             userID,
 			ServerURL:          serverURL,
-			AuthorityPublicKey: strings.TrimSpace(os.Getenv("STONEWARD_AUTHORITY_PUBKEY")),
+			AuthorityPublicKey: strings.TrimSpace(os.Getenv("FABRIAL_AUTHORITY_PUBKEY")),
 			CreatedAt:          time.Now().UTC(),
 			ExpiresAt:          time.Now().UTC().Add(24 * time.Hour), // Ambient token defaults to 24h
 		}
@@ -180,7 +177,7 @@ func LoadFabrialAuth() (*FabrialAuthContext, error) {
 		return nil, fmt.Errorf("%w: %w", ErrCorruptedAuthFile, err)
 	}
 
-	if envPub := strings.TrimSpace(os.Getenv("STONEWARD_AUTHORITY_PUBKEY")); envPub != "" {
+	if envPub := strings.TrimSpace(os.Getenv("FABRIAL_AUTHORITY_PUBKEY")); envPub != "" {
 		auth.AuthorityPublicKey = envPub
 	}
 

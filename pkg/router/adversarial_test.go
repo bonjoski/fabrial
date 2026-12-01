@@ -403,36 +403,6 @@ func TestAdversarial_SubagentTaskInjection(t *testing.T) {
 	}
 }
 
-// TestAdversarial_HalfshardFailClosed asserts that when fail_closed is enabled for Halfshard,
-// network operations fail closed immediately when the proxy is offline.
-func TestAdversarial_HalfshardFailClosed(t *testing.T) {
-	tmpDir := t.TempDir()
-	policyFile := filepath.Join(tmpDir, "fabrial.yaml")
-	policyContent := `version: "2.0"
-halfshard:
-  enabled: true
-  proxy_addr: "127.0.0.1:19999" # offline port
-  fail_closed: true
-`
-	if err := os.WriteFile(policyFile, []byte(policyContent), 0644); err != nil {
-		t.Fatalf("failed to write policy: %v", err)
-	}
-
-	opts := &ExecutionOptions{
-		PolicyPath: policyFile,
-		Net:        true,
-		Quiet:      true,
-	}
-
-	_, err := Route(opts, []string{"curl", "https://api.openai.com"})
-	if err == nil {
-		t.Fatalf("FAIL-OPEN: expected Route to abort when Halfshard proxy is offline and fail_closed: true")
-	}
-	if !strings.Contains(err.Error(), "Halfshard wire guard proxy offline") {
-		t.Fatalf("expected error mentioning Halfshard proxy offline, got: %v", err)
-	}
-}
-
 // TestAdversarial_FAB09_EnforceHermeticAttestationFailClosed verifies that when
 // attestation.enforce_hermetic is true, passing --no-attestation OR missing soulcaster fails closed.
 func TestAdversarial_FAB09_EnforceHermeticAttestationFailClosed(t *testing.T) {
@@ -594,14 +564,10 @@ func TestAdversarial_ArchiveZipSlipEscalation(t *testing.T) {
 	}
 }
 
-// TestAdversarial_OptionalPillars_3StateRouting verifies State 1 (invisible),
-// State 2 (auto-discovered), and State 3 (fail-closed exit 126 on missing/spoofed required binaries).
-func TestAdversarial_OptionalPillars_3StateRouting(t *testing.T) {
-	// Ensure no stale HALFSHARD_PROXY_ADDR / SHIELD_PROXY_ADDR interferes
-	t.Setenv("HALFSHARD_PROXY_ADDR", "")
-	t.Setenv("SHIELD_PROXY_ADDR", "")
-
-	t.Run("State1_HalfshardAbsent_NetDoesNotFailOrInjectDeadProxy", func(t *testing.T) {
+// TestAdversarial_PillarPinning_FailClosedRouting verifies that cryptographic pillar_digests
+// pinning fails closed (exit 126) on missing, non-executable, or symlinked decoy binaries.
+func TestAdversarial_PillarPinning_FailClosedRouting(t *testing.T) {
+	t.Run("Unpinned_NetDoesNotInjectDeadProxy", func(t *testing.T) {
 		emptyBin := t.TempDir()
 		workDir := t.TempDir()
 		policyFile := filepath.Join(workDir, "fabrial.yaml")
@@ -614,40 +580,35 @@ func TestAdversarial_OptionalPillars_3StateRouting(t *testing.T) {
 			Net:            true,
 			Quiet:          true,
 			DryRun:         true,
-			PillarResolver: &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)},
+			PillarResolver: &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true},
 		}, []string{"curl", "https://example.com"})
 		if err != nil {
-			t.Fatalf("State 1: Route with --net failed when halfshard is absent & unrequired: %v", err)
+			t.Fatalf("Route with --net failed unexpectedly: %v", err)
 		}
 		for _, env := range dec.InjectedEnv {
-			if strings.HasPrefix(env, "HTTP_PROXY=") || strings.HasPrefix(env, "SOVEREIGN_HALFSHARD_ACTIVE=") {
-				t.Fatalf("State 1: injected dead Halfshard proxy env %q when halfshard is absent", env)
+			if strings.HasPrefix(env, "HTTP_PROXY=") {
+				t.Fatalf("unexpected HTTP_PROXY env %q injected", env)
 			}
 		}
 	})
 
-	t.Run("State3_RequireHalfshardOrStormcageMissing_FailClosedExit126", func(t *testing.T) {
+	t.Run("PinnedPillarMissing_FailClosedExit126", func(t *testing.T) {
 		emptyBin := t.TempDir()
-		for _, tc := range []struct {
-			name string
-			yaml string
-		}{
-			{"RequireHalfshard", "version: \"1\"\nrequire_halfshard: true\n"},
-			{"LegacyRequireShieldAlias", "version: \"1\"\nrequire_shield: true\n"},
-			{"RequireStormcage", "version: \"1\"\nrequire_stormcage: true\n"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
+		digest := strings.Repeat("a", 64)
+		for _, pillar := range []string{"airlock", "argus"} {
+			t.Run(pillar, func(t *testing.T) {
 				pFile := filepath.Join(t.TempDir(), "fabrial.yaml")
-				if err := os.WriteFile(pFile, []byte(tc.yaml), 0644); err != nil {
+				yamlCfg := "version: \"1\"\npillar_digests:\n  " + pillar + ": \"" + digest + "\"\n"
+				if err := os.WriteFile(pFile, []byte(yamlCfg), 0644); err != nil {
 					t.Fatalf("write policy: %v", err)
 				}
 				_, err := Route(&ExecutionOptions{
 					PolicyPath:     pFile,
 					Quiet:          true,
-					PillarResolver: &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)},
+					PillarResolver: &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true},
 				}, []string{"git", "status"})
 				if err == nil {
-					t.Fatalf("FAIL-OPEN (%s): Route succeeded despite missing required pillar", tc.name)
+					t.Fatalf("FAIL-OPEN (%s): Route succeeded despite missing pinned pillar", pillar)
 				}
 				var ffe *ux.FixForwardError
 				if !errors.As(err, &ffe) || ffe.ExitCode != pillars.ExitCodeRequiredMissing {
@@ -657,35 +618,37 @@ func TestAdversarial_OptionalPillars_3StateRouting(t *testing.T) {
 		}
 	})
 
-	t.Run("State3_AdversarialNonExecOrSymlinkDecoy_StillFailsClosed", func(t *testing.T) {
+	t.Run("AdversarialNonExecOrSymlinkDecoy_StillFailsClosed", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("POSIX permission/symlink test")
 		}
 		binDir := t.TempDir()
-		// Non-executable halfshard + spoofed symlink stormcage -> /bin/sh
-		if err := os.WriteFile(filepath.Join(binDir, "halfshard"), []byte("#!/bin/sh\nexit 0\n"), 0644); err != nil {
-			t.Fatalf("write non-exec halfshard: %v", err)
+		// Non-executable airlock + spoofed symlink argus -> /bin/sh
+		if err := os.WriteFile(filepath.Join(binDir, "airlock"), []byte("#!/bin/sh\nexit 0\n"), 0644); err != nil {
+			t.Fatalf("write non-exec airlock: %v", err)
 		}
-		if err := os.Symlink("/bin/sh", filepath.Join(binDir, "stormcage")); err != nil {
-			t.Fatalf("symlink stormcage: %v", err)
+		if err := os.Symlink("/bin/sh", filepath.Join(binDir, "argus")); err != nil {
+			t.Fatalf("symlink argus: %v", err)
 		}
 
-		for _, field := range []string{"require_halfshard: true", "require_stormcage: true"} {
+		digest := strings.Repeat("b", 64)
+		for _, pillar := range []string{"airlock", "argus"} {
 			pFile := filepath.Join(t.TempDir(), "fabrial.yaml")
-			if err := os.WriteFile(pFile, []byte("version: \"1\"\n"+field+"\n"), 0644); err != nil {
+			yamlCfg := "version: \"1\"\npillar_digests:\n  " + pillar + ": \"" + digest + "\"\n"
+			if err := os.WriteFile(pFile, []byte(yamlCfg), 0644); err != nil {
 				t.Fatalf("write policy: %v", err)
 			}
 			_, err := Route(&ExecutionOptions{
 				PolicyPath:     pFile,
 				Quiet:          true,
-				PillarResolver: &pillars.Resolver{Lookup: pillars.LookupInPATH(binDir)},
+				PillarResolver: &pillars.Resolver{Lookup: pillars.LookupInPATH(binDir), DisableTrustStore: true},
 			}, []string{"echo", "ok"})
 			if err == nil {
-				t.Fatalf("FAIL-OPEN (%s): Route accepted non-exec/symlink decoy", field)
+				t.Fatalf("FAIL-OPEN (%s): Route accepted non-exec/symlink decoy", pillar)
 			}
 			var ffe *ux.FixForwardError
 			if !errors.As(err, &ffe) || ffe.ExitCode != pillars.ExitCodeRequiredMissing {
-				t.Fatalf("expected FixForwardError exit 126 for %s, got %v", field, err)
+				t.Fatalf("expected FixForwardError exit 126 for %s, got %v", pillar, err)
 			}
 		}
 	})

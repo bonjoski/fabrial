@@ -57,9 +57,7 @@ var DeprecatedCommands = []string{
 	"fabrial-doctor",
 	"argus-audit",
 	"airlock-status",
-	"shield-status",
 	"conjoiner-check",
-	"stormcage-scan",
 	"soulcaster-verify",
 	"bomhound-enrich",
 }
@@ -96,7 +94,7 @@ func SuperEngineering(targetDir string) (*Result, error) {
 }
 
 // SuperEngineeringWithResolver integrates the Bonjoski security fabric into targetDir using
-// an injectable optional-pillar resolver for deterministic 3-State Halfshard discovery.
+// an injectable pillar provenance resolver.
 func SuperEngineeringWithResolver(targetDir string, resolver *pillars.Resolver) (*Result, error) {
 	if targetDir == "" {
 		targetDir = "."
@@ -106,9 +104,8 @@ func SuperEngineeringWithResolver(targetDir string, resolver *pillars.Resolver) 
 	}
 
 	req, _ := pillars.LoadRequirements("", targetDir)
-	halfshardRes := resolver.ResolveHalfshard(req)
-	if halfshardRes.State == pillars.StateRequiredMissing {
-		return nil, halfshardRes.Err
+	if err := resolver.EnforceRequired(req); err != nil {
+		return nil, err
 	}
 
 	configDir := filepath.Join(targetDir, ".super.engineering")
@@ -153,38 +150,17 @@ func SuperEngineeringWithResolver(targetDir string, resolver *pillars.Resolver) 
 	}
 	rawMap["setup"] = setupList
 
-	// 2. Ensure run targets has "halfshard" ONLY when Halfshard is installed (State 2).
-	// In State 1 (not installed & not required), do not inject a dead "halfshard" run target.
-	var runList []map[string]interface{}
-	if existingRun, ok := rawMap["run"].([]interface{}); ok {
+	// 2. Preserve any existing user run targets cleanly
+	if existingRun, ok := rawMap["run"].([]interface{}); ok && len(existingRun) > 0 {
+		var runList []map[string]interface{}
 		for _, item := range existingRun {
 			if m, ok := item.(map[string]interface{}); ok {
 				runList = append(runList, m)
 			}
 		}
-	}
-	if halfshardRes.IsActive() {
-		hasHalfshard := false
-		for _, r := range runList {
-			if name, ok := r["name"].(string); ok && name == "halfshard" {
-				hasHalfshard = true
-				break
-			}
+		if len(runList) > 0 {
+			rawMap["run"] = runList
 		}
-		if !hasHalfshard {
-			halfshardRun := map[string]interface{}{
-				"name": "halfshard",
-				"commands": []interface{}{
-					"halfshard proxy --addr 127.0.0.1:8443 --tls",
-				},
-				"default": false,
-			}
-			runList = append(runList, halfshardRun)
-			result.RunAdded = append(result.RunAdded, "halfshard")
-		}
-		rawMap["run"] = runList
-	} else if len(runList) > 0 {
-		rawMap["run"] = runList
 	}
 
 	// 3. Ensure shared slash commands
@@ -448,15 +424,8 @@ func SuperEngineeringGlobal() (*Result, error) {
 	}
 
 	req, _ := pillars.LoadRequirements("", ".")
-	halfshardRes := pillars.DefaultResolver().ResolveHalfshard(req)
-	if halfshardRes.State == pillars.StateRequiredMissing {
-		return nil, halfshardRes.Err
-	}
-	if halfshardRes.IsActive() {
-		runCmd := exec.Command(scPath, "project", "scripts", "set", "run", "halfshard", "halfshard proxy --addr 127.0.0.1:8443 --tls", "--scope", "user")
-		if err := runCmd.Run(); err == nil {
-			result.RunAdded = append(result.RunAdded, "halfshard (user fallback)")
-		}
+	if err := pillars.DefaultResolver().EnforceRequired(req); err != nil {
+		return nil, err
 	}
 
 	return result, nil

@@ -1,5 +1,5 @@
 // Package supervisor provides lifecycle orchestration for all resident sovereign security daemons:
-// Locksmith, Argus, Aegisbox, Halfshard, and Stormcage.
+// Locksmith, Argus, and Aegisbox.
 package supervisor
 
 import (
@@ -117,34 +117,25 @@ func (s *Supervisor) engine() Engine {
 }
 
 func (s *Supervisor) lookupBinary(name string) (string, error) {
-	if _, isOpt := pillars.IsOptionalPillar(name); isOpt {
-		res := s.Resolver
-		if res == nil {
-			res = pillars.DefaultResolver()
-		}
-		if res.Lookup != nil {
-			return res.Lookup(name)
-		}
-		return pillars.LookupExecutable(name)
+	if s.Resolver != nil && s.Resolver.Lookup != nil {
+		return s.Resolver.Lookup(name)
 	}
 	return router.FindExecutable(name)
 }
 
 // NewDefaultSupervisor returns a Supervisor pre-configured with all active sovereign fabric daemons,
-// honoring 3-state optional pillar discovery for Halfshard and Stormcage from the current directory's fabrial.yaml.
+// loading pillar pinning requirements from the current directory's fabrial.yaml.
 func NewDefaultSupervisor() *Supervisor {
 	return NewSupervisorForDir(".")
 }
 
-// NewSupervisorForDir returns a Supervisor with 3-state optional pillar discovery grounded in dir's fabrial.yaml.
+// NewSupervisorForDir returns a Supervisor grounded in dir's fabrial.yaml.
 func NewSupervisorForDir(dir string) *Supervisor {
 	req, _ := pillars.LoadRequirements("", dir)
 	return NewSupervisor(pillars.DefaultResolver(), req)
 }
 
 // NewSupervisor builds a Supervisor with an injectable pillar resolver and explicit policy requirements.
-// Optional private daemons (Halfshard, Stormcage) are omitted in State 1 (absent & unrequired),
-// auto-included in State 2 (installed on PATH), and included with Required=true in State 3 (missing & required).
 func NewSupervisor(resolver *pillars.Resolver, req pillars.Requirements) *Supervisor {
 	if resolver == nil {
 		resolver = pillars.DefaultResolver()
@@ -159,6 +150,7 @@ func NewSupervisor(resolver *pillars.Resolver, req pillars.Requirements) *Superv
 			PIDFile:    filepath.Join(home, ".locksmith", "locksmith.pid"),
 			LogFile:    filepath.Join(home, ".locksmith", "daemon.log"),
 			SocketPath: doctor.ResolveLocksmithSocketPath(),
+			Required:   req.HasPolicyPin(pillars.Locksmith),
 			HealthProbe: func(ctx context.Context) bool {
 				sock := doctor.ResolveLocksmithSocketPath()
 				conn, err := (&net.Dialer{}).DialContext(ctx, "unix", sock)
@@ -176,6 +168,7 @@ func NewSupervisor(resolver *pillars.Resolver, req pillars.Requirements) *Superv
 			StopArgs:   []string{"daemon", "stop"},
 			PIDFile:    filepath.Join(home, ".argus", "argus.pid"),
 			SocketPath: doctor.ResolveArgusSocketPath(),
+			Required:   req.HasPolicyPin(pillars.Argus),
 			HealthProbe: func(ctx context.Context) bool {
 				sock := doctor.ResolveArgusSocketPath()
 				conn, err := (&net.Dialer{}).DialContext(ctx, "unix", sock)
@@ -193,6 +186,7 @@ func NewSupervisor(resolver *pillars.Resolver, req pillars.Requirements) *Superv
 			StopArgs:   []string{"daemon", "stop"},
 			PIDFile:    filepath.Join(home, ".aegisbox", "aegisboxd.pid"),
 			SocketPath: router.ResolveAegisboxSocketPath(),
+			Required:   req.HasPolicyPin(pillars.Aegisbox),
 			HealthProbe: func(ctx context.Context) bool {
 				sock := router.ResolveAegisboxSocketPath()
 				conn, err := (&net.Dialer{}).DialContext(ctx, "unix", sock)
@@ -205,42 +199,6 @@ func NewSupervisor(resolver *pillars.Resolver, req pillars.Requirements) *Superv
 		},
 	}
 
-	if halfshardRes := resolver.ResolveHalfshard(req); halfshardRes.IsVisible() {
-		services = append(services, ServiceDef{
-			Name:       "Halfshard",
-			BinaryName: "halfshard",
-			StartArgs:  []string{"proxy", "--addr", "127.0.0.1:8443", "--tls"},
-			PIDFile:    filepath.Join(home, ".halfshard", "halfshard.pid"),
-			LogFile:    filepath.Join(home, ".halfshard", "proxy.log"),
-			TCPAddr:    "127.0.0.1:8443",
-			Required:   halfshardRes.Required,
-			HealthProbe: func(_ context.Context) bool {
-				_, ok := router.DetectHalfshardProxy()
-				return ok
-			},
-		})
-	}
-
-	if stormcageRes := resolver.ResolveStormcage(req); stormcageRes.IsVisible() {
-		services = append(services, ServiceDef{
-			Name:       "Stormcage",
-			BinaryName: "stormcage",
-			StartArgs:  []string{"daemon", "--port", "8088"},
-			PIDFile:    filepath.Join(home, ".stormcage", "stormcage.pid"),
-			LogFile:    filepath.Join(home, ".stormcage", "daemon.log"),
-			TCPAddr:    "127.0.0.1:8088",
-			Required:   stormcageRes.Required,
-			HealthProbe: func(ctx context.Context) bool {
-				conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:8088")
-				if err == nil {
-					_ = conn.Close()
-					return true
-				}
-				return false
-			},
-		})
-	}
-
 	return &Supervisor{
 		Services: services,
 		Engine:   osExecEngine{},
@@ -249,24 +207,24 @@ func NewSupervisor(resolver *pillars.Resolver, req pillars.Requirements) *Superv
 }
 
 // CheckRequiredStatuses returns a calm UB-CLI-v2 FixForwardError (exit 126) if any
-// explicitly required optional daemon is in StateError or missing its binary.
+// explicitly pinned/required daemon is in StateError or missing its binary.
 func (s *Supervisor) CheckRequiredStatuses(statuses []ServiceStatus) *ux.FixForwardError {
 	for _, st := range statuses {
 		if !st.Required {
 			continue
 		}
-		opt, ok := pillars.IsOptionalPillar(st.Name)
+		p, ok := pillars.IsKnownPillar(st.Name)
 		if !ok {
 			continue
 		}
 		if st.State == StateError {
 			if st.BinaryPath == "" {
-				return pillars.NewRequiredMissingError(opt, st.Message)
+				return pillars.NewRequiredMissingError(p, st.Message)
 			}
-			return pillars.NewRequiredUnhealthyError(opt, st.Message)
+			return pillars.NewRequiredUnhealthyError(p, st.Message)
 		}
-		if _, err := s.lookupBinary(string(opt)); err != nil {
-			return pillars.NewRequiredMissingError(opt, "")
+		if _, err := s.lookupBinary(string(p)); err != nil {
+			return pillars.NewRequiredMissingError(p, "")
 		}
 	}
 	return nil
@@ -655,11 +613,11 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 	res := s.StartService(ctx, def)
 	if res.State == StateError {
 		if def.Required {
-			if opt, isOpt := pillars.IsOptionalPillar(def.BinaryName); isOpt {
+			if p, ok := pillars.IsKnownPillar(def.BinaryName); ok {
 				if res.BinaryPath == "" {
-					return pillars.NewRequiredMissingError(opt, res.Message)
+					return pillars.NewRequiredMissingError(p, res.Message)
 				}
-				return pillars.NewRequiredUnhealthyError(opt, res.Message)
+				return pillars.NewRequiredUnhealthyError(p, res.Message)
 			}
 		}
 		return fmt.Errorf("%s", res.Message)

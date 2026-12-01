@@ -15,7 +15,7 @@ High-assurance developer workstations and sovereign AI coding environments must 
 1. Every probed tool exits `0` within its strict `5s` per-probe deadline.
 2. Zero outbound DNS or TCP/UDP socket attempts occur (any `EPERM` denial, dial failure, or network-error signature marks `attempted_egress: true` and fails the audit with a non-zero exit code).
 3. All stdout/stderr capture is bounded at `2 MiB` per probe and hung subprocess groups are terminated cleanly via `PGID` kill.
-4. Optional local pillars follow Fabrial's **3-State Optional Discovery Contract** (invisible when absent & unrequired, probed when installed, and fail-closed `exit 126` when explicitly mandated in `fabrial.yaml` and missing).
+4. Any pillar explicitly pinned in `fabrial.yaml` `pillar_digests` is verified against its SHA-256 digest and fails closed with `exit 126` if missing or mismatched.
 
 ---
 
@@ -74,8 +74,8 @@ fabrial doctor --airgap --json
 }
 ```
 
-### 3. Enforce Fail-Closed Optional Pillars in `fabrial.yaml`
-If your repository declares `require_halfshard: true` or `require_stormcage: true` in `fabrial.yaml` and the verified binary is absent, `fabrial doctor --airgap` fails closed immediately with **exit code `126`** and a calm Fix-Forward remediation diagnostic on `stderr`.
+### 3. Enforce Fail-Closed Pillar Digest Pinning in `fabrial.yaml`
+If your repository pins a pillar SHA-256 digest in `fabrial.yaml` (`pillar_digests`) and the verified binary is absent or tampered with, `fabrial doctor --airgap` fails closed immediately with **exit code `126`** and a calm Fix-Forward remediation diagnostic on `stderr`.
 
 ---
 

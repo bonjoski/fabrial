@@ -59,10 +59,10 @@ func TestDefaultCommands(t *testing.T) {
 }
 
 func TestSuperEngineering_FreshDirectory(t *testing.T) {
-	t.Run("State1_HalfshardAbsent_NoHalfshardRunScript", func(t *testing.T) {
+	t.Run("FreshConfig_SetupAndCommandsCreated", func(t *testing.T) {
 		tempDir := t.TempDir()
 		emptyBin := t.TempDir()
-		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}
+		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}
 
 		res, err := SuperEngineeringWithResolver(tempDir, resolver)
 		if err != nil {
@@ -79,7 +79,7 @@ func TestSuperEngineering_FreshDirectory(t *testing.T) {
 			t.Errorf("unexpected SetupAdded: %v", res.SetupAdded)
 		}
 		if len(res.RunAdded) != 0 {
-			t.Errorf("State 1: expected zero run scripts added when halfshard is absent, got: %v", res.RunAdded)
+			t.Errorf("expected zero run scripts added, got: %v", res.RunAdded)
 		}
 
 		configPath := filepath.Join(tempDir, ".super.engineering", "config.json")
@@ -92,35 +92,7 @@ func TestSuperEngineering_FreshDirectory(t *testing.T) {
 			t.Fatalf("invalid JSON generated: %v", err)
 		}
 		if _, hasRun := parsed["run"]; hasRun {
-			t.Errorf("State 1: expected no 'run' key in fresh config when halfshard is absent, got: %v", parsed["run"])
-		}
-	})
-
-	t.Run("State2_HalfshardInstalled_HalfshardRunScriptAdded", func(t *testing.T) {
-		tempDir := t.TempDir()
-		resolver := &pillars.Resolver{
-			Lookup:            pillars.StaticLookup(map[string]string{"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard"}),
-			DisableTrustStore: true,
-		}
-
-		res, err := SuperEngineeringWithResolver(tempDir, resolver)
-		if err != nil {
-			t.Fatalf("SuperEngineeringWithResolver failed: %v", err)
-		}
-		if len(res.RunAdded) != 1 || res.RunAdded[0] != "halfshard" {
-			t.Errorf("State 2: expected RunAdded=[halfshard], got %v", res.RunAdded)
-		}
-
-		// Verify file on disk
-		configPath := filepath.Join(tempDir, ".super.engineering", "config.json")
-		data, err := os.ReadFile(configPath)
-		if err != nil {
-			t.Fatalf("failed to read generated config: %v", err)
-		}
-
-		var parsed map[string]interface{}
-		if err := json.Unmarshal(data, &parsed); err != nil {
-			t.Fatalf("invalid JSON generated: %v", err)
+			t.Errorf("expected no 'run' key in fresh config, got: %v", parsed["run"])
 		}
 
 		setupList := parsed["setup"].([]interface{})
@@ -147,17 +119,18 @@ func TestSuperEngineering_FreshDirectory(t *testing.T) {
 		}
 	})
 
-	t.Run("State3_RequireHalfshardMissing_FailClosedExit126", func(t *testing.T) {
+	t.Run("PinnedPillarMissing_FailClosedExit126", func(t *testing.T) {
 		tempDir := t.TempDir()
 		emptyBin := t.TempDir()
-		if err := os.WriteFile(filepath.Join(tempDir, "fabrial.yaml"), []byte("version: \"1\"\nrequire_halfshard: true\n"), 0644); err != nil {
+		digest := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		if err := os.WriteFile(filepath.Join(tempDir, "fabrial.yaml"), []byte("version: \"1\"\npillar_digests:\n  airlock: \""+digest+"\"\n"), 0644); err != nil {
 			t.Fatalf("write fabrial.yaml: %v", err)
 		}
-		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}
+		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}
 
 		_, err := SuperEngineeringWithResolver(tempDir, resolver)
 		if err == nil {
-			t.Fatal("FAIL-OPEN: expected SuperEngineeringWithResolver to fail closed when require_halfshard: true and halfshard is missing")
+			t.Fatal("FAIL-OPEN: expected SuperEngineeringWithResolver to fail closed when pinned airlock is missing")
 		}
 		var ffe *ux.FixForwardError
 		if !errors.As(err, &ffe) || ffe.ExitCode != pillars.ExitCodeRequiredMissing {
@@ -186,9 +159,9 @@ func TestSuperEngineering_PrunesDeprecatedCommands(t *testing.T) {
       "command": "airlock doctor"
     },
     {
-      "id": "old-shield",
-      "name": "shield-status",
-      "command": "shield status"
+      "id": "old-conjoiner",
+      "name": "conjoiner-check",
+      "command": "conjoiner status"
     },
     {
       "id": "old-argus",
@@ -245,8 +218,8 @@ func TestSuperEngineering_PrunesDeprecatedCommands(t *testing.T) {
 	if _, exists := cmdMap["airlock-status"]; exists {
 		t.Errorf("airlock-status should have been pruned")
 	}
-	if _, exists := cmdMap["shield-status"]; exists {
-		t.Errorf("shield-status should have been pruned")
+	if _, exists := cmdMap["conjoiner-check"]; exists {
+		t.Errorf("conjoiner-check should have been pruned")
 	}
 	if _, exists := cmdMap["argus-audit"]; exists {
 		t.Errorf("argus-audit should have been pruned")

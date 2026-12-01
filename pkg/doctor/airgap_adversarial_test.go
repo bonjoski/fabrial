@@ -213,8 +213,8 @@ func main() {
 	})
 }
 
-func TestAirgapAudit_OptionalPillars_3StateContract(t *testing.T) {
-	t.Run("State1_AbsentAndUnrequired_OmittedCleanly", func(t *testing.T) {
+func TestAirgapAudit_PinnedPillars_Contract(t *testing.T) {
+	t.Run("UnpinnedInstalledTools_ProbedCleanly", func(t *testing.T) {
 		resolver := &pillars.Resolver{
 			Lookup: pillars.StaticLookup(map[string]string{
 				"airlock": "/opt/homebrew/bin/airlock",
@@ -231,65 +231,31 @@ func TestAirgapAudit_OptionalPillars_3StateContract(t *testing.T) {
 			},
 		})
 		if err != nil {
-			t.Fatalf("State 1: unexpected error: %v", err)
+			t.Fatalf("unexpected error: %v", err)
 		}
 		if !report.AllPassed || report.EgressDetected {
-			t.Fatalf("State 1: expected AllPassed=true, EgressDetected=false; got %+v", report)
-		}
-
-		rawJSON, err := FormatAirgapJSON(report)
-		if err != nil {
-			t.Fatalf("FormatAirgapJSON failed: %v", err)
-		}
-		tbl := FormatAirgapTable(report)
-		if strings.Contains(string(rawJSON), "halfshard") || strings.Contains(string(rawJSON), "stormcage") {
-			t.Fatalf("State 1: JSON output leaked absent optional pillars:\n%s", string(rawJSON))
-		}
-		if strings.Contains(strings.ToLower(tbl), "halfshard") || strings.Contains(strings.ToLower(tbl), "stormcage") {
-			t.Fatalf("State 1: Table output leaked absent optional pillars:\n%s", tbl)
-		}
-	})
-
-	t.Run("State2_InstalledOptionalPillars_Probed", func(t *testing.T) {
-		resolver := &pillars.Resolver{
-			Lookup: pillars.StaticLookup(map[string]string{
-				"airlock":   "/opt/homebrew/bin/airlock",
-				"halfshard": "/opt/homebrew/bin/halfshard",
-				"stormcage": "/opt/homebrew/bin/stormcage",
-			}),
-			DisableTrustStore: true,
-		}
-
-		report, err := RunAirgapAudit(context.Background(), AirgapAuditOptions{
-			Resolver:     resolver,
-			Requirements: &pillars.Requirements{},
-			Runner: func(ctx context.Context, bin string, args []string, env []string) AirgapCommandResult {
-				return AirgapCommandResult{Stdout: "ok", ExitCode: 0}
-			},
-		})
-		if err != nil {
-			t.Fatalf("State 2: unexpected error: %v", err)
-		}
-		if !report.AllPassed {
-			t.Fatalf("State 2: expected AllPassed=true, got %+v", report)
+			t.Fatalf("expected AllPassed=true, EgressDetected=false; got %+v", report)
 		}
 		seen := make(map[string]bool)
 		for _, r := range report.Results {
 			seen[r.Tool] = true
 		}
-		if !seen["halfshard"] || !seen["stormcage"] {
-			t.Fatalf("State 2: expected halfshard and stormcage to be probed, got %+v", seen)
+		if !seen["airlock"] || !seen["argus"] {
+			t.Fatalf("expected airlock and argus to be probed, got %+v", seen)
 		}
 	})
 
-	t.Run("State3_RequiredMissing_FailsClosedExit126", func(t *testing.T) {
+	t.Run("PinnedMissing_FailsClosedExit126", func(t *testing.T) {
 		resolver := &pillars.Resolver{
 			Lookup:            pillars.LookupInPATH(t.TempDir()),
 			DisableTrustStore: true,
 		}
+		digest := strings.Repeat("a", 64)
 		req := &pillars.Requirements{
-			RequireHalfshard: true,
-			RequireStormcage: true,
+			PillarDigests: map[string]string{
+				"airlock": digest,
+				"argus":   digest,
+			},
 		}
 
 		report, err := RunAirgapAudit(context.Background(), AirgapAuditOptions{
@@ -300,7 +266,7 @@ func TestAirgapAudit_OptionalPillars_3StateContract(t *testing.T) {
 			},
 		})
 		if err == nil {
-			t.Fatalf("FAIL-OPEN: expected FixForwardError (exit 126) in State 3, got nil")
+			t.Fatalf("FAIL-OPEN: expected FixForwardError (exit 126) for missing pinned pillar, got nil")
 		}
 		var ffe *ux.FixForwardError
 		if !errors.As(err, &ffe) || ffe == nil {
@@ -310,7 +276,7 @@ func TestAirgapAudit_OptionalPillars_3StateContract(t *testing.T) {
 			t.Fatalf("expected ExitCode 126, got %d", ffe.ExitCode)
 		}
 		if report == nil || report.AllPassed {
-			t.Fatalf("expected populated failed report in State 3, got %+v", report)
+			t.Fatalf("expected populated failed report for missing pinned pillar, got %+v", report)
 		}
 	})
 }

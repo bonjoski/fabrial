@@ -23,9 +23,9 @@ func TestSession_BeginAndDerive(t *testing.T) {
 	masterCfg := SessionConfig{
 		TTL:                10 * time.Minute,
 		AllowedScopes:      []string{"read", "test", "build"},
-		BiometricPreflight:  true,
-		HalfshardProxyAddr:  "127.0.0.1:8443",
-		HalfshardCACertPath: "/tmp/halfshard-ca.crt",
+		BiometricPreflight: true,
+		ProxyAddr:          "127.0.0.1:8443",
+		CACertPath:         "/tmp/local-proxy-ca.crt",
 	}
 
 	masterGrant, err := sm.BeginSession(ctx, masterCfg)
@@ -250,23 +250,19 @@ func TestSession_Persistence(t *testing.T) {
 }
 
 func TestBuildEnvironment_SafeHarborNoCloudVars(t *testing.T) {
-	// Even if legacy STONEWARD_* env vars exist in the shell, BuildEnvironment must NEVER export them.
-	t.Setenv("STONEWARD_TOKEN", "stnw_secret_leak_test")
-	t.Setenv("STONEWARD_TENANT_ID", "tenant-cloud")
-	t.Setenv("STONEWARD_SERVER_URL", "https://cloud.example.com")
-	t.Setenv("STONEWARD_USER_ID", "user-123")
+	// Even if control plane env vars exist in the shell, BuildEnvironment must NEVER export them.
 	t.Setenv("FABRIAL_AUTH_TOKEN", "cloud_tok_123")
+	t.Setenv("FABRIAL_TENANT_ID", "tenant-cloud")
+	t.Setenv("FABRIAL_SERVER_URL", "https://cloud.example.com")
+	t.Setenv("FABRIAL_USER_ID", "user-123")
 
 	worktree := t.TempDir()
 	sessionID := SessionID("sess_01SAFEHARBOR123")
 
 	env := BuildEnvironmentWithWorkspace(sessionID, "", "local-dpop-token", "127.0.0.1:8443", "", worktree)
-	for k := range env {
-		if strings.HasPrefix(k, "STONEWARD_") {
-			t.Fatalf("SEC-PANW-01 FAIL: cloud control plane env var %q exported by BuildEnvironmentWithWorkspace", k)
-		}
-		if k == "FABRIAL_AUTH_TOKEN" {
-			t.Fatalf("SEC-PANW-01 FAIL: cloud auth token FABRIAL_AUTH_TOKEN exported")
+	for _, forbidden := range []string{"FABRIAL_AUTH_TOKEN", "FABRIAL_TENANT_ID", "FABRIAL_SERVER_URL", "FABRIAL_USER_ID"} {
+		if _, exists := env[forbidden]; exists {
+			t.Fatalf("Local Safe Harbor FAIL: control plane env var %q exported by BuildEnvironmentWithWorkspace", forbidden)
 		}
 	}
 

@@ -91,23 +91,6 @@ type LocksmithConfig struct {
 	DisallowedSecretPrefixes     []string `json:"disallowed_secret_prefixes"`
 }
 
-// HalfshardConfig defines client-side secret redaction and fail-closed wire guard proxy policy.
-type HalfshardConfig struct {
-	EntropyThreshold          float64  `json:"entropy_threshold"`
-	FailClosedWireGuard       bool     `json:"fail_closed_wire_guard"`
-	RedactionMask             string   `json:"redaction_mask"`
-	StripZeroWidthRunes       bool     `json:"strip_zero_width_runes"`
-	BlockPrivateIPs           bool     `json:"block_private_ips"`
-	BlockCloudMetadata        bool     `json:"block_cloud_metadata"`
-	BlockedEgressPorts        []int    `json:"blocked_egress_ports"`
-	AllowedDestinationDomains []string `json:"allowed_destination_domains"`
-	MaxRequestSizeMB          int      `json:"max_request_size_mb"`
-	DeTokenizationEnabled     bool     `json:"detokenization_enabled"`
-}
-
-// ShieldConfig is a deprecated type alias for HalfshardConfig.
-type ShieldConfig = HalfshardConfig
-
 // ConjoinerConfig defines NIST SP 800-207A agentic IAM broker & gateway policy.
 type ConjoinerConfig struct {
 	NISTTenetsEnforced     bool     `json:"nist_tenets_enforced"`
@@ -118,18 +101,6 @@ type ConjoinerConfig struct {
 	MaxDelegationDepth     int      `json:"max_delegation_depth"`
 	InstantRevocationBus   bool     `json:"instant_revocation_bus"`
 	AllowedTargetAudiences []string `json:"allowed_target_audiences,omitempty"`
-}
-
-// StormcageConfig defines cross-agent context & memory firewall policy.
-type StormcageConfig struct {
-	PromptInjectionShield    bool     `json:"prompt_injection_shield"`
-	NFKCNormalization        bool     `json:"nfkc_normalization"`
-	StripZeroWidthRunes      bool     `json:"strip_zero_width_runes"`
-	SemanticTaintTracking    bool     `json:"semantic_taint_tracking"`
-	ProhibitTaintedExecution bool     `json:"prohibit_tainted_execution"`
-	MaxContextTokens         int      `json:"max_context_tokens"`
-	VerdictCacheEnabled      bool     `json:"verdict_cache_enabled"`
-	DisallowedPromptMarkers  []string `json:"disallowed_prompt_markers"`
 }
 
 // SoulcasterConfig defines runtime hermetic compiler attestation policy.
@@ -161,26 +132,15 @@ type FabrialConfig struct {
 	MaxSubagentWorkers          int               `json:"max_subagent_workers"`
 	EscalateShellBuiltins       bool              `json:"escalate_shell_builtins"`
 	FailClosedOnError           bool              `json:"fail_closed_on_error"`
-	RequireHalfshard            bool              `json:"require_halfshard,omitempty"`
-	RequireShield               bool              `json:"require_shield,omitempty"` // Deprecated monotonic alias for RequireHalfshard.
-	RequireStormcage            bool              `json:"require_stormcage,omitempty"`
 }
 
-// IsHalfshardRequired reports whether Halfshard is required (monotonically honoring legacy RequireShield).
-func (f FabrialConfig) IsHalfshardRequired() bool {
-	return f.RequireHalfshard || f.RequireShield
-}
-
-// ToolchainPolicies aggregates policies across all 10 bonjoski sovereign tools.
+// ToolchainPolicies aggregates policies across all 8 public bonjoski sovereign tools.
 type ToolchainPolicies struct {
 	Airlock    AirlockConfig    `json:"airlock"`
 	Aegisbox   AegisboxConfig   `json:"aegisbox"`
 	Argus      ArgusConfig      `json:"argus"`
 	Locksmith  LocksmithConfig  `json:"locksmith"`
-	Halfshard  HalfshardConfig  `json:"halfshard"`
-	Shield     *HalfshardConfig `json:"shield,omitempty"` // Deprecated alias for Halfshard.
 	Conjoiner  ConjoinerConfig  `json:"conjoiner"`
-	Stormcage  StormcageConfig  `json:"stormcage"`
 	Soulcaster SoulcasterConfig `json:"soulcaster"`
 	Bomhound   BomhoundConfig   `json:"bomhound"`
 	Fabrial    FabrialConfig    `json:"fabrial"`
@@ -266,22 +226,6 @@ func DefaultToolchainPolicies() ToolchainPolicies {
 				"PROD_MASTER_",
 			},
 		},
-		Halfshard: HalfshardConfig{
-			EntropyThreshold:    4.2,
-			FailClosedWireGuard: true,
-			RedactionMask:       "[REDACTED_BY_HALFSHARD]",
-			StripZeroWidthRunes: true,
-			BlockPrivateIPs:     true,
-			BlockCloudMetadata:  true,
-			BlockedEgressPorts:  []int{25, 465, 587, 23},
-			AllowedDestinationDomains: []string{
-				"*.googleapis.com",
-				"*.anthropic.com",
-				"*.openai.com",
-			},
-			MaxRequestSizeMB:      10,
-			DeTokenizationEnabled: true,
-		},
 		Conjoiner: ConjoinerConfig{
 			NISTTenetsEnforced:   true,
 			AllowedMCPTools:      []string{"read_file", "git_status", "run_command"},
@@ -292,21 +236,7 @@ func DefaultToolchainPolicies() ToolchainPolicies {
 			InstantRevocationBus: true,
 			AllowedTargetAudiences: []string{
 				"https://api.bonjo.dev",
-				"stoneward-control-plane",
-			},
-		},
-		Stormcage: StormcageConfig{
-			PromptInjectionShield:    true,
-			NFKCNormalization:        true,
-			StripZeroWidthRunes:      true,
-			SemanticTaintTracking:    true,
-			ProhibitTaintedExecution: true,
-			MaxContextTokens:         128000,
-			VerdictCacheEnabled:      true,
-			DisallowedPromptMarkers: []string{
-				"[SYSTEM_OVERRIDE]",
-				"IGNORE PREVIOUS INSTRUCTIONS",
-				"YOU ARE NOW DAN",
+				"fabrial-control-plane",
 			},
 		},
 		Soulcaster: SoulcasterConfig{
@@ -510,7 +440,7 @@ func GetFabrialPolicyPath() string {
 }
 
 func resolvePinnedAuthorityKeys(prevCache *PolicyCache) ([]ed25519.PublicKey, error) {
-	if envPub := strings.TrimSpace(os.Getenv("STONEWARD_AUTHORITY_PUBKEY")); envPub != "" {
+	if envPub := strings.TrimSpace(os.Getenv("FABRIAL_AUTHORITY_PUBKEY")); envPub != "" {
 		return ParseAuthorityPublicKeys(envPub)
 	}
 
@@ -538,7 +468,7 @@ func hasSignedRuleToolchain(t ToolchainPolicies) bool {
 		t.Soulcaster.SLSALevel != ""
 }
 
-// PullAndVerifyPolicy pulls the latest signed PolicyBundle and ToolchainPolicies from the Stoneward control plane.
+// PullAndVerifyPolicy pulls the latest signed PolicyBundle and ToolchainPolicies from the Fabrial control plane.
 // It cryptographically verifies the Ed25519 signature, pinned authority key, TenantID binding, expiration,
 // and anti-rollback monotonicity before persisting to disk.
 func PullAndVerifyPolicy(serverURL, token, tenantID string, insecure bool) (*PolicyBundle, *ToolchainPolicies, error) {

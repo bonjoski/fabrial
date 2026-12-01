@@ -19,14 +19,6 @@ type BinaryIdentity struct {
 // knownBonjoskiBinaries maps canonical bonjoski CLI/daemon binary names to their
 // authoritative Go module paths. Reading debug/buildinfo never executes the binary.
 var knownBonjoskiBinaries = map[string]BinaryIdentity{
-	"halfshard": {
-		BinaryName:     "halfshard",
-		AllowedModules: []string{"github.com/bonjoski/halfshard"},
-	},
-	"stormcage": {
-		BinaryName:     "stormcage",
-		AllowedModules: []string{"github.com/bonjoski/stormcage"},
-	},
 	"fabrial": {
 		BinaryName:     "fabrial",
 		AllowedModules: []string{"github.com/bonjoski/fabrial"},
@@ -67,9 +59,13 @@ var knownBonjoskiBinaries = map[string]BinaryIdentity{
 		BinaryName:     "coppermind",
 		AllowedModules: []string{"github.com/bonjoski/coppermind"},
 	},
-	"stoneward": {
-		BinaryName:     "stoneward",
-		AllowedModules: []string{"github.com/bonjoski/stoneward"},
+	"tinmind": {
+		BinaryName:     "tinmind",
+		AllowedModules: []string{"github.com/bonjoski/tinmind"},
+	},
+	"oathgate": {
+		BinaryName:     "oathgate",
+		AllowedModules: []string{"github.com/bonjoski/oathgate"},
 	},
 }
 

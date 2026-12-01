@@ -9,12 +9,11 @@ import (
 	"strings"
 
 	"github.com/bonjoski/fabrial/pkg/pillars"
-	"github.com/bonjoski/fabrial/pkg/router"
 )
 
 var validEnvKeyRegex = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
-// BuildEnvironment generates the strictly local, PANW Safe Harbor compliant
+// BuildEnvironment generates the strictly local, 100% Local Safe Harbor compliant
 // ambient security environment map for an active session.
 // If FABRIAL_WORKTREE_ROOT is set in the process environment, it also exports
 // FABRIAL_WORKTREE_ROOT and FABRIAL_RECEIPT_DIR.
@@ -24,7 +23,7 @@ func BuildEnvironment(sessionID SessionID, parentID SessionID, token string, pro
 
 // BuildEnvironmentWithWorkspace generates the strictly local ambient security
 // environment map for an active session bound to worktreeRoot.
-// Per SEC-PANW-01, zero cloud control plane variables (STONEWARD_*, etc.) are exported.
+// Zero cloud control plane variables are exported.
 func BuildEnvironmentWithWorkspace(sessionID SessionID, parentID SessionID, token string, proxyAddr string, caCertPath string, worktreeRoot string) map[string]string {
 	env := map[string]string{
 		"FABRIAL_SESSION_ACTIVE": "1",
@@ -47,7 +46,6 @@ func BuildEnvironmentWithWorkspace(sessionID SessionID, parentID SessionID, toke
 		env["HTTPS_PROXY"] = proxyAddr
 		env["http_proxy"] = proxyAddr
 		env["https_proxy"] = proxyAddr
-		env["SOVEREIGN_HALFSHARD_ACTIVE"] = "1"
 	}
 
 	if caCertPath != "" {
@@ -66,11 +64,8 @@ func BuildEnvironmentWithWorkspace(sessionID SessionID, parentID SessionID, toke
 	return env
 }
 
-// ResolveSessionProxyAddr applies the 3-State optional pillar discovery contract for Halfshard
-// (and enforces any required Stormcage pillar) when determining the ambient session HTTP_PROXY:
-//   - State 3 (required pillar missing): returns a fail-closed *ux.FixForwardError (exit 126).
-//   - State 2 (halfshard installed on PATH): returns explicitAddr if provided, else active proxy addr or 127.0.0.1:8443.
-//   - State 1 (halfshard absent & unrequired): returns explicitAddr only if explicitly set by flag, else "" (no dead proxy).
+// ResolveSessionProxyAddr enforces any cryptographic pillar digest pins and returns
+// explicitAddr only when explicitly supplied by the user (never injecting a dead default proxy).
 func ResolveSessionProxyAddr(explicitAddr string, explicitSet bool, resolver *pillars.Resolver, req pillars.Requirements) (string, error) {
 	if resolver == nil {
 		resolver = pillars.DefaultResolver()
@@ -78,20 +73,6 @@ func ResolveSessionProxyAddr(explicitAddr string, explicitSet bool, resolver *pi
 	if err := resolver.EnforceRequired(req); err != nil {
 		return "", err
 	}
-	hsRes := resolver.ResolveHalfshard(req)
-	if hsRes.IsActive() {
-		if explicitSet && strings.TrimSpace(explicitAddr) != "" {
-			return strings.TrimSpace(explicitAddr), nil
-		}
-		if addr, ok := router.DetectHalfshardProxy(); ok {
-			return addr, nil
-		}
-		if strings.TrimSpace(explicitAddr) != "" {
-			return strings.TrimSpace(explicitAddr), nil
-		}
-		return "127.0.0.1:8443", nil
-	}
-	// State 1 (StateAbsent): never inject a dead default proxy pointing to a non-existent Halfshard daemon.
 	if explicitSet {
 		return strings.TrimSpace(explicitAddr), nil
 	}

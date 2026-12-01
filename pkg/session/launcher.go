@@ -29,9 +29,6 @@ type LaunchConfig struct {
 	Biometric        bool              `json:"biometric"`
 	PolicyPath       string            `json:"policy_path,omitempty"`
 	WorkDir          string            `json:"work_dir,omitempty"`
-	RequireHalfshard bool              `json:"require_halfshard,omitempty"`
-	RequireShield    bool              `json:"require_shield,omitempty"` // Deprecated monotonic alias for RequireHalfshard.
-	RequireStormcage bool              `json:"require_stormcage,omitempty"`
 	PillarResolver   *pillars.Resolver `json:"-"`
 }
 
@@ -51,8 +48,7 @@ func LaunchSession(ctx context.Context, sm *SessionManager, cfg LaunchConfig) er
 		cfg.Profile = "agent"
 	}
 
-	// Enforce 3-State optional pillar discovery (Halfshard / Stormcage).
-	// State 3 (explicitly required in fabrial.yaml or LaunchConfig but missing on PATH) fails closed (exit 126).
+	// Enforce cryptographic pillar digest pins from fabrial.yaml (fail-closed exit 126).
 	resolver := cfg.PillarResolver
 	if resolver == nil && sm != nil && sm.pillarResolver != nil {
 		resolver = sm.pillarResolver
@@ -61,36 +57,15 @@ func LaunchSession(ctx context.Context, sm *SessionManager, cfg LaunchConfig) er
 		resolver = pillars.DefaultResolver()
 	}
 
-	req := pillars.Requirements{
-		RequireHalfshard: cfg.RequireHalfshard || cfg.RequireShield,
-		RequireShield:    cfg.RequireShield,
-		RequireStormcage: cfg.RequireStormcage,
-	}
+	var req pillars.Requirements
 	if pol, _, err := policy.LoadPolicy(cfg.PolicyPath, cfg.WorkDir); err == nil && pol != nil {
-		polReq := pillars.RequirementsFromPolicy(pol)
-		req.RequireHalfshard = req.RequireHalfshard || polReq.IsHalfshardRequired()
-		req.RequireStormcage = req.RequireStormcage || polReq.RequireStormcage
-		req.StrictPillarPinning = polReq.StrictPillarPinning
-		req.PillarDigests = polReq.PillarDigests
+		req = pillars.RequirementsFromPolicy(pol)
 	} else if cfg.PolicyPath != "" {
 		return fmt.Errorf("failed to load fabrial policy: %w", err)
 	}
 
 	if err := resolver.EnforceRequired(req); err != nil {
 		return err
-	}
-
-	// State 1 (Halfshard absent & unrequired): never inject a dead HTTP_PROXY / HalfshardProxyAddr.
-	// State 2 (Halfshard installed): preserve explicit ProxyAddr or default to active/127.0.0.1:8443.
-	effectiveProxyAddr := ""
-	if resolver.ResolveHalfshard(req).IsActive() {
-		if cfg.ProxyAddr != "" {
-			effectiveProxyAddr = cfg.ProxyAddr
-		} else if addr, ok := router.DetectHalfshardProxy(); ok {
-			effectiveProxyAddr = addr
-		} else {
-			effectiveProxyAddr = "127.0.0.1:8443"
-		}
 	}
 
 	// 1. Check for existing active unexpired master session
@@ -109,11 +84,10 @@ func LaunchSession(ctx context.Context, sm *SessionManager, cfg LaunchConfig) er
 			WorkspacePath:      cfg.WorkDir,
 			TTL:                cfg.TTL,
 			AllowedScopes:      cfg.Scopes,
-			HalfshardProxyAddr: effectiveProxyAddr,
+			ProxyAddr:          cfg.ProxyAddr,
 			BiometricPreflight: cfg.Biometric,
-			RequireHalfshard:   req.IsHalfshardRequired(),
-			RequireStormcage:   req.RequireStormcage,
 			PillarResolver:     resolver,
+			PillarRequirements: &req,
 		}
 		var err error
 		activeGrant, err = sm.BeginSession(ctx, sessCfg)

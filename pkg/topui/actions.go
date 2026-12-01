@@ -33,8 +33,6 @@ var (
 		"conjoiner":  true,
 		"soulcaster": true,
 		"bomhound":   true,
-		"halfshard":  true,
-		"stormcage":  true,
 	}
 )
 

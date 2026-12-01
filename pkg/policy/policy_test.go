@@ -219,13 +219,6 @@ attestation:
   targets:
     - "go build*"
     - "cargo build*"
-halfshard:
-  enabled: true
-  proxy_addr: "127.0.0.1:8443"
-  auto_inject_env: true
-firewall:
-  enabled: true
-  engine: "stormcage"
 iam:
   enabled: true
   broker: "conjoiner"
@@ -253,42 +246,36 @@ supply_chain:
 	if p.ShouldAttest([]string{"eslint", "."}) {
 		t.Errorf("expected eslint NOT to trigger ShouldAttest")
 	}
-
-	sc := p.GetHalfshardConfig()
-	if !sc.Enabled || sc.ProxyAddr != "127.0.0.1:8443" {
-		t.Errorf("unexpected halfshard config: %+v", sc)
+	if p.IAM == nil || !p.IAM.Enabled || p.IAM.Broker != "conjoiner" {
+		t.Errorf("unexpected iam config: %+v", p.IAM)
+	}
+	if p.SupplyChain == nil || !p.SupplyChain.AutoEnrichSBOM || p.SupplyChain.Engine != "bomhound" {
+		t.Errorf("unexpected supply_chain config: %+v", p.SupplyChain)
 	}
 }
 
-func TestPolicy_RequireOptionalPillarsDefaultsAndParsing(t *testing.T) {
-	// DefaultPolicy must leave optional private pillars unrequired (false)
+func TestPolicy_PillarPinningDefaultsAndParsing(t *testing.T) {
 	def := DefaultPolicy()
-	if def.IsHalfshardRequired() || def.IsStormcageRequired() {
-		t.Fatalf("expected DefaultPolicy require_halfshard and require_stormcage to default to false")
+	if def.StrictPillarPinning || len(def.PillarDigests) != 0 {
+		t.Fatalf("expected DefaultPolicy strict_pillar_pinning false and empty pillar_digests")
 	}
 
 	var empty Policy
 	if err := yaml.Unmarshal([]byte("version: \"1\"\nname: \"public\"\n"), &empty); err != nil {
 		t.Fatalf("unmarshal empty: %v", err)
 	}
-	if empty.IsHalfshardRequired() || empty.IsStormcageRequired() {
-		t.Fatalf("expected omitted require_halfshard/require_stormcage to default to false")
+	if empty.StrictPillarPinning || len(empty.PillarDigests) != 0 {
+		t.Fatalf("expected omitted pinning fields to default to false/empty")
 	}
 
 	var strict Policy
-	if err := yaml.Unmarshal([]byte("version: \"1\"\nrequire_halfshard: true\nrequire_stormcage: true\n"), &strict); err != nil {
+	if err := yaml.Unmarshal([]byte("version: \"1\"\nstrict_pillar_pinning: true\npillar_digests:\n  airlock: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"), &strict); err != nil {
 		t.Fatalf("unmarshal strict: %v", err)
 	}
-	if !strict.IsHalfshardRequired() || !strict.IsStormcageRequired() {
-		t.Fatalf("expected explicit require_halfshard and require_stormcage to be true, got %+v", strict)
+	if !strict.StrictPillarPinning {
+		t.Fatalf("expected strict_pillar_pinning to be true")
 	}
-
-	// Backward-compatible monotonic fail-closed alias: legacy require_shield: true MUST still require Halfshard.
-	var legacy Policy
-	if err := yaml.Unmarshal([]byte("version: \"1\"\nrequire_shield: true\n"), &legacy); err != nil {
-		t.Fatalf("unmarshal legacy: %v", err)
-	}
-	if !legacy.IsHalfshardRequired() {
-		t.Fatalf("FAIL-OPEN: legacy require_shield: true did not set IsHalfshardRequired()=true")
+	if strict.PillarDigests["airlock"] == "" {
+		t.Fatalf("expected pillar_digests.airlock to be parsed")
 	}
 }

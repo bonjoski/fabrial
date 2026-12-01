@@ -17,13 +17,13 @@ import (
 // adversarial tests exercise authentic Mach-O/ELF debug/buildinfo & SHA-256 verification
 // in <200ms total without recompiling per subtest.
 var (
-	fixtureOnce         sync.Once
-	fixtureErr          error
-	fixtureRoot         string
-	genuineHalfshardBin string
-	genuineStormBin     string
-	evilCollisionBin    string
-	forgedHalfshardBin  string
+	fixtureOnce       sync.Once
+	fixtureErr        error
+	fixtureRoot       string
+	genuineAirlockBin string
+	genuineArgusBin   string
+	evilCollisionBin  string
+	forgedAirlockBin  string
 )
 
 func TestMain(m *testing.M) {
@@ -72,19 +72,19 @@ func ensureCompiledFixtures(t *testing.T) {
 		}
 		fixtureRoot = dir
 
-		genuineHalfshardBin, fixtureErr = buildRealGoFixture(dir, "github.com/bonjoski/halfshard", "cmd/halfshard", "halfshard", "genuine")
+		genuineAirlockBin, fixtureErr = buildRealGoFixture(dir, "github.com/bonjoski/airlock", "cmd/airlock", "airlock", "genuine")
 		if fixtureErr != nil {
 			return
 		}
-		genuineStormBin, fixtureErr = buildRealGoFixture(dir, "github.com/bonjoski/stormcage", "cmd/stormcage", "stormcage", "genuine")
+		genuineArgusBin, fixtureErr = buildRealGoFixture(dir, "github.com/bonjoski/argus", "cmd/argus", "argus", "genuine")
 		if fixtureErr != nil {
 			return
 		}
-		evilCollisionBin, fixtureErr = buildRealGoFixture(dir, "github.com/evil/halfshard", "cmd/halfshard", "halfshard", "thirdparty")
+		evilCollisionBin, fixtureErr = buildRealGoFixture(dir, "github.com/evil/airlock", "cmd/airlock", "airlock", "thirdparty")
 		if fixtureErr != nil {
 			return
 		}
-		forgedHalfshardBin, fixtureErr = buildRealGoFixture(dir, "github.com/bonjoski/halfshard", "cmd/halfshard", "halfshard", "forged-trojan-v2")
+		forgedAirlockBin, fixtureErr = buildRealGoFixture(dir, "github.com/bonjoski/airlock", "cmd/airlock", "airlock", "forged-trojan-v2")
 	})
 	if fixtureErr != nil {
 		t.Fatalf("compile Go provenance fixtures: %v", fixtureErr)
@@ -111,103 +111,116 @@ func installFixtureCopy(t *testing.T, srcBin, dstDir, name string) string {
 	return dst
 }
 
-func TestResolve_State1_AbsentAndUnrequired(t *testing.T) {
+func TestResolve_AbsentAndUnpinned(t *testing.T) {
 	emptyDir := t.TempDir()
 	r := &Resolver{Lookup: LookupInPATH(emptyDir), DisableTrustStore: true}
-	req := Requirements{RequireHalfshard: false, RequireStormcage: false}
+	req := Requirements{}
 
-	hsRes := r.ResolveHalfshard(req)
-	if hsRes.State != StateAbsent {
-		t.Fatalf("expected Halfshard StateAbsent, got %s", hsRes.State)
+	alRes := r.Resolve(Airlock, req)
+	if alRes.State != StateAbsent {
+		t.Fatalf("expected Airlock StateAbsent, got %s", alRes.State)
 	}
-	if hsRes.IsVisible() || hsRes.IsActive() {
-		t.Fatalf("expected Halfshard invisible and inactive in State 1, got %+v", hsRes)
+	if alRes.IsVisible() || alRes.IsActive() {
+		t.Fatalf("expected Airlock invisible and inactive when absent, got %+v", alRes)
 	}
-	if hsRes.Err != nil {
-		t.Fatalf("expected nil Err in State 1, got %v", hsRes.Err)
+	if alRes.Err != nil {
+		t.Fatalf("expected nil Err when absent and unpinned, got %v", alRes.Err)
 	}
 
-	scRes := r.ResolveStormcage(req)
-	if scRes.State != StateAbsent {
-		t.Fatalf("expected Stormcage StateAbsent, got %s", scRes.State)
+	arRes := r.Resolve(Argus, req)
+	if arRes.State != StateAbsent {
+		t.Fatalf("expected Argus StateAbsent, got %s", arRes.State)
 	}
-	if scRes.IsVisible() || scRes.IsActive() {
-		t.Fatalf("expected Stormcage invisible and inactive in State 1, got %+v", scRes)
+	if arRes.IsVisible() || arRes.IsActive() {
+		t.Fatalf("expected Argus invisible and inactive when absent, got %+v", arRes)
 	}
 
 	if err := r.EnforceRequired(req); err != nil {
-		t.Fatalf("expected EnforceRequired nil in State 1, got %v", err)
+		t.Fatalf("expected EnforceRequired nil when unpinned, got %v", err)
 	}
 }
 
-func TestResolve_State2_InstalledAutoDiscoveredWithBuildInfo(t *testing.T) {
+func TestResolve_InstalledWithBuildInfo(t *testing.T) {
 	ensureCompiledFixtures(t)
 	binDir := t.TempDir()
-	hsPath := installFixtureCopy(t, genuineHalfshardBin, binDir, "halfshard")
-	scPath := installFixtureCopy(t, genuineStormBin, binDir, "stormcage")
-
-	r := &Resolver{Lookup: LookupInPATH(binDir), DisableTrustStore: true}
-	req := Requirements{RequireHalfshard: false, RequireStormcage: false}
-
-	hsRes := r.ResolveHalfshard(req)
-	if hsRes.State != StateInstalled {
-		t.Fatalf("expected Halfshard StateInstalled, got %s (err=%v)", hsRes.State, hsRes.Err)
-	}
-	if !hsRes.IsVisible() || !hsRes.IsActive() {
-		t.Fatalf("expected Halfshard visible and active in State 2, got %+v", hsRes)
-	}
-	if hsRes.BinaryPath != hsPath {
-		t.Fatalf("expected canonical BinaryPath=%s, got %s", hsPath, hsRes.BinaryPath)
-	}
-	if hsRes.ModulePath != "github.com/bonjoski/halfshard" {
-		t.Fatalf("expected ModulePath=github.com/bonjoski/halfshard, got %q", hsRes.ModulePath)
-	}
-
-	scRes := r.ResolveStormcage(req)
-	if scRes.State != StateInstalled {
-		t.Fatalf("expected Stormcage StateInstalled, got %s (err=%v)", scRes.State, scRes.Err)
-	}
-	if scRes.BinaryPath != scPath {
-		t.Fatalf("expected canonical BinaryPath=%s, got %s", scPath, scRes.BinaryPath)
-	}
-	if scRes.ModulePath != "github.com/bonjoski/stormcage" {
-		t.Fatalf("expected ModulePath=github.com/bonjoski/stormcage, got %q", scRes.ModulePath)
-	}
-
-	if err := r.EnforceRequired(Requirements{RequireHalfshard: true, RequireStormcage: true}); err != nil {
-		t.Fatalf("expected EnforceRequired nil when both verified binaries installed, got %v", err)
-	}
-}
-
-func TestResolve_State2_PartialInstall(t *testing.T) {
-	ensureCompiledFixtures(t)
-	binDir := t.TempDir()
-	installFixtureCopy(t, genuineHalfshardBin, binDir, "halfshard")
+	alPath := installFixtureCopy(t, genuineAirlockBin, binDir, "airlock")
+	arPath := installFixtureCopy(t, genuineArgusBin, binDir, "argus")
 
 	r := &Resolver{Lookup: LookupInPATH(binDir), DisableTrustStore: true}
 	req := Requirements{}
 
-	if got := r.ResolveHalfshard(req).State; got != StateInstalled {
-		t.Fatalf("expected Halfshard StateInstalled, got %s", got)
+	alRes := r.Resolve(Airlock, req)
+	if alRes.State != StateInstalled {
+		t.Fatalf("expected Airlock StateInstalled, got %s (err=%v)", alRes.State, alRes.Err)
 	}
-	if got := r.ResolveStormcage(req).State; got != StateAbsent {
-		t.Fatalf("expected Stormcage StateAbsent, got %s", got)
+	if !alRes.IsVisible() || !alRes.IsActive() {
+		t.Fatalf("expected Airlock visible and active, got %+v", alRes)
+	}
+	if alRes.BinaryPath != alPath {
+		t.Fatalf("expected canonical BinaryPath=%s, got %s", alPath, alRes.BinaryPath)
+	}
+	if alRes.ModulePath != "github.com/bonjoski/airlock" {
+		t.Fatalf("expected ModulePath=github.com/bonjoski/airlock, got %q", alRes.ModulePath)
+	}
+
+	arRes := r.Resolve(Argus, req)
+	if arRes.State != StateInstalled {
+		t.Fatalf("expected Argus StateInstalled, got %s (err=%v)", arRes.State, arRes.Err)
+	}
+	if arRes.BinaryPath != arPath {
+		t.Fatalf("expected canonical BinaryPath=%s, got %s", arPath, arRes.BinaryPath)
+	}
+	if arRes.ModulePath != "github.com/bonjoski/argus" {
+		t.Fatalf("expected ModulePath=github.com/bonjoski/argus, got %q", arRes.ModulePath)
+	}
+
+	alDigest, err := ComputeFileSHA256(alPath)
+	if err != nil {
+		t.Fatalf("ComputeFileSHA256 airlock: %v", err)
+	}
+	arDigest, err := ComputeFileSHA256(arPath)
+	if err != nil {
+		t.Fatalf("ComputeFileSHA256 argus: %v", err)
+	}
+
+	if err := r.EnforceRequired(Requirements{
+		PillarDigests: map[string]string{
+			"airlock": alDigest,
+			"argus":   arDigest,
+		},
+	}); err != nil {
+		t.Fatalf("expected EnforceRequired nil when both verified pinned binaries installed, got %v", err)
 	}
 }
 
-func TestResolve_State3_RequiredMissingFailClosed(t *testing.T) {
+func TestResolve_PartialInstall(t *testing.T) {
+	ensureCompiledFixtures(t)
+	binDir := t.TempDir()
+	installFixtureCopy(t, genuineAirlockBin, binDir, "airlock")
+
+	r := &Resolver{Lookup: LookupInPATH(binDir), DisableTrustStore: true}
+	req := Requirements{}
+
+	if got := r.Resolve(Airlock, req).State; got != StateInstalled {
+		t.Fatalf("expected Airlock StateInstalled, got %s", got)
+	}
+	if got := r.Resolve(Argus, req).State; got != StateAbsent {
+		t.Fatalf("expected Argus StateAbsent, got %s", got)
+	}
+}
+
+func TestResolve_PinnedMissingFailClosed(t *testing.T) {
 	emptyDir := t.TempDir()
 	r := &Resolver{Lookup: LookupInPATH(emptyDir), DisableTrustStore: true}
+	digest := strings.Repeat("a", 64)
 
 	for _, tc := range []struct {
 		name   string
-		pillar OptionalPillar
+		pillar Pillar
 		req    Requirements
-		field  string
 	}{
-		{"HalfshardRequiredMissing", Halfshard, Requirements{RequireHalfshard: true}, "require_halfshard"},
-		{"LegacyRequireShieldAliasMissing", Halfshard, Requirements{RequireShield: true}, "require_halfshard"},
-		{"StormcageRequiredMissing", Stormcage, Requirements{RequireStormcage: true}, "require_stormcage"},
+		{"AirlockPinnedMissing", Airlock, Requirements{PillarDigests: map[string]string{"airlock": digest}}},
+		{"ArgusPinnedMissing", Argus, Requirements{PillarDigests: map[string]string{"argus": digest}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := r.Resolve(tc.pillar, tc.req)
@@ -218,7 +231,7 @@ func TestResolve_State3_RequiredMissingFailClosed(t *testing.T) {
 				t.Fatalf("unexpected resolution flags: %+v", res)
 			}
 			if res.Err == nil {
-				t.Fatal("FAIL-OPEN: expected non-nil error in State 3")
+				t.Fatal("FAIL-OPEN: expected non-nil error for missing pinned pillar")
 			}
 
 			var ffe *ux.FixForwardError
@@ -228,8 +241,8 @@ func TestResolve_State3_RequiredMissingFailClosed(t *testing.T) {
 			if ffe.ExitCode != ExitCodeRequiredMissing {
 				t.Fatalf("expected ExitCode %d, got %d", ExitCodeRequiredMissing, ffe.ExitCode)
 			}
-			if !strings.Contains(ffe.Summary, tc.field) {
-				t.Fatalf("expected Summary to mention %s, got %q", tc.field, ffe.Summary)
+			if !strings.Contains(ffe.Summary, string(tc.pillar)) {
+				t.Fatalf("expected Summary to mention %s, got %q", tc.pillar, ffe.Summary)
 			}
 			if ffe.RemediationCmd == "" || ffe.WhyOneLiner == "" {
 				t.Fatalf("expected non-empty RemediationCmd and WhyOneLiner: %+v", ffe)
@@ -237,7 +250,7 @@ func TestResolve_State3_RequiredMissingFailClosed(t *testing.T) {
 
 			enforceErr := r.EnforceRequired(tc.req)
 			if enforceErr == nil {
-				t.Fatal("FAIL-OPEN: EnforceRequired returned nil in State 3")
+				t.Fatal("FAIL-OPEN: EnforceRequired returned nil for missing pinned pillar")
 			}
 		})
 	}
@@ -246,27 +259,27 @@ func TestResolve_State3_RequiredMissingFailClosed(t *testing.T) {
 func TestTrustPillar_RoundTripAndStrictPinning(t *testing.T) {
 	ensureCompiledFixtures(t)
 	binDir := t.TempDir()
-	hsPath := installFixtureCopy(t, genuineHalfshardBin, binDir, "halfshard")
+	alPath := installFixtureCopy(t, genuineAirlockBin, binDir, "airlock")
 	storePath := filepath.Join(t.TempDir(), ".fabrial", "trusted-pillars.json")
 
-	res, err := TrustPillar("halfshard", storePath, LookupInPATH(binDir))
+	res, err := TrustPillar("airlock", storePath, LookupInPATH(binDir))
 	if err != nil {
 		t.Fatalf("TrustPillar failed: %v", err)
 	}
-	if res.BinaryPath != hsPath {
-		t.Fatalf("expected pinned BinaryPath=%s, got %s", hsPath, res.BinaryPath)
+	if res.BinaryPath != alPath {
+		t.Fatalf("expected pinned BinaryPath=%s, got %s", alPath, res.BinaryPath)
 	}
 	if !IsValidSHA256Hex(res.SHA256) {
 		t.Fatalf("invalid SHA256 returned: %q", res.SHA256)
 	}
 
 	r := &Resolver{Lookup: LookupInPATH(binDir), TrustStorePath: storePath}
-	resolved := r.ResolveHalfshard(Requirements{RequireHalfshard: true, StrictPillarPinning: true})
+	resolved := r.Resolve(Airlock, Requirements{StrictPillarPinning: true})
 	if resolved.State != StateInstalled || resolved.SHA256 != res.SHA256 {
 		t.Fatalf("expected StateInstalled with matching SHA256, got %+v", resolved)
 	}
 
-	removed, err := RemoveTrustedPillar("halfshard", storePath)
+	removed, err := RemoveTrustedPillar("airlock", storePath)
 	if err != nil || !removed {
 		t.Fatalf("RemoveTrustedPillar failed: removed=%v err=%v", removed, err)
 	}
@@ -275,18 +288,18 @@ func TestTrustPillar_RoundTripAndStrictPinning(t *testing.T) {
 func TestLoadRequirements_FromFabrialYAML(t *testing.T) {
 	dir := t.TempDir()
 
-	// Default (no fabrial.yaml): all false
+	// Default (no fabrial.yaml): all false/empty
 	req, err := LoadRequirements("", dir)
 	if err != nil {
 		t.Fatalf("LoadRequirements without file failed: %v", err)
 	}
-	if req.IsHalfshardRequired() || req.RequireStormcage || req.StrictPillarPinning {
-		t.Fatalf("expected all requirements false by default, got %+v", req)
+	if req.StrictPillarPinning || len(req.PillarDigests) != 0 {
+		t.Fatalf("expected empty requirements by default, got %+v", req)
 	}
 
-	// Explicit fabrial.yaml with require_halfshard, require_stormcage, strict_pillar_pinning & pillar_digests
+	// Explicit fabrial.yaml with strict_pillar_pinning & pillar_digests
 	digest := strings.Repeat("a", 64)
-	yamlContent := "version: \"1\"\nrequire_halfshard: true\nrequire_stormcage: true\nstrict_pillar_pinning: true\npillar_digests:\n  halfshard: \"" + digest + "\"\n"
+	yamlContent := "version: \"1\"\nstrict_pillar_pinning: true\npillar_digests:\n  airlock: \"" + digest + "\"\n"
 	yamlPath := filepath.Join(dir, "fabrial.yaml")
 	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0644); err != nil {
 		t.Fatalf("write fabrial.yaml: %v", err)
@@ -296,23 +309,10 @@ func TestLoadRequirements_FromFabrialYAML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRequirements with file failed: %v", err)
 	}
-	if !req2.IsHalfshardRequired() || !req2.RequireStormcage || !req2.StrictPillarPinning {
-		t.Fatalf("expected all requirement flags true, got %+v", req2)
+	if !req2.StrictPillarPinning {
+		t.Fatalf("expected StrictPillarPinning true, got %+v", req2)
 	}
-	if req2.PillarDigests["halfshard"] != digest {
-		t.Fatalf("expected pillar_digests.halfshard=%s, got %q", digest, req2.PillarDigests["halfshard"])
-	}
-
-	// Backward-compatible legacy require_shield: true MUST monotonically require Halfshard.
-	legacyDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(legacyDir, "fabrial.yaml"), []byte("version: \"1\"\nrequire_shield: true\n"), 0644); err != nil {
-		t.Fatalf("write legacy fabrial.yaml: %v", err)
-	}
-	reqLegacy, err := LoadRequirements("", legacyDir)
-	if err != nil {
-		t.Fatalf("LoadRequirements legacy failed: %v", err)
-	}
-	if !reqLegacy.IsHalfshardRequired() {
-		t.Fatalf("FAIL-OPEN: legacy require_shield: true did not set IsHalfshardRequired()=true")
+	if req2.PillarDigests["airlock"] != digest {
+		t.Fatalf("expected pillar_digests.airlock=%s, got %q", digest, req2.PillarDigests["airlock"])
 	}
 }

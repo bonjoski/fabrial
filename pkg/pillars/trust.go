@@ -310,18 +310,10 @@ func ListTrustedPillars(storePath string) (*TrustStore, []string, error) {
 
 // expectedPinForPillar merges fabrial.yaml pillar_digests and the local trust store.
 // If BOTH specify a digest for the same pillar and they disagree, it fails closed.
-// For "halfshard", legacy "shield" pin keys are also inspected fail-closed so an existing
-// hardened fabrial.yaml or trust store never silently loses digest pinning.
 func expectedPinForPillar(name string, req Requirements, trustStorePath string) (string, bool, error) {
 	cleanName := strings.ToLower(strings.TrimSpace(name))
-	legacyAlias := ""
-	if cleanName == string(Halfshard) {
-		legacyAlias = "shield"
-	}
 
 	resolveMapPin := func(m map[string]string, sourceLabel string) (string, bool, error) {
-		var primaryPin, legacyPin string
-		var hasPrimary, hasLegacy bool
 		for k, v := range m {
 			ck := strings.ToLower(strings.TrimSpace(k))
 			if ck == cleanName {
@@ -329,28 +321,8 @@ func expectedPinForPillar(name string, req Requirements, trustStorePath string) 
 				if err != nil {
 					return "", false, fmt.Errorf("%s.%s: %w", sourceLabel, cleanName, err)
 				}
-				primaryPin = dig
-				hasPrimary = true
-			} else if legacyAlias != "" && ck == legacyAlias {
-				dig, err := NormalizeSHA256(v)
-				if err != nil {
-					return "", false, fmt.Errorf("%s.%s: %w", sourceLabel, legacyAlias, err)
-				}
-				legacyPin = dig
-				hasLegacy = true
+				return dig, true, nil
 			}
-		}
-		if hasPrimary && hasLegacy {
-			if subtle.ConstantTimeCompare([]byte(primaryPin), []byte(legacyPin)) != 1 {
-				return "", true, fmt.Errorf("conflicting SHA-256 pins for %s (%s) and legacy %s (%s) in %s", cleanName, primaryPin[:12], legacyAlias, legacyPin[:12], sourceLabel)
-			}
-			return primaryPin, true, nil
-		}
-		if hasPrimary {
-			return primaryPin, true, nil
-		}
-		if hasLegacy {
-			return legacyPin, true, nil
 		}
 		return "", false, nil
 	}
@@ -391,7 +363,7 @@ func expectedPinForPillar(name string, req Requirements, trustStorePath string) 
 // VerifyPinnedDigest enforces Layer 3 cryptographic SHA-256 digest pinning on resolvedPath.
 // Returns (actualDigest, nil) on success, or a fail-closed exit-126 *ux.FixForwardError on
 // mismatch, tampering, invalid pin, or unpinned binary under StrictPillarPinning.
-func VerifyPinnedDigest(p OptionalPillar, resolvedPath string, req Requirements, trustStorePath string) (string, error) {
+func VerifyPinnedDigest(p Pillar, resolvedPath string, req Requirements, trustStorePath string) (string, error) {
 	expected, pinned, err := expectedPinForPillar(string(p), req, trustStorePath)
 	if err != nil {
 		return "", NewDigestMismatchError(p, resolvedPath, err.Error())
@@ -420,7 +392,7 @@ func VerifyPinnedDigest(p OptionalPillar, resolvedPath string, req Requirements,
 
 // NewDigestMismatchError constructs a calm UB-CLI-v2 fail-closed FixForwardError (exit 126)
 // when a discovered binary fails SHA-256 digest verification (defeating forged Go binaries).
-func NewDigestMismatchError(p OptionalPillar, binaryPath, detail string) *ux.FixForwardError {
+func NewDigestMismatchError(p Pillar, binaryPath, detail string) *ux.FixForwardError {
 	name := p.DisplayName()
 	bin := string(p)
 	summary := fmt.Sprintf("Pillar %s (%s) failed cryptographic SHA-256 digest verification: %s", name, binaryPath, detail)
@@ -431,14 +403,14 @@ func NewDigestMismatchError(p OptionalPillar, binaryPath, detail string) *ux.Fix
 		RemediationCmd: fmt.Sprintf("Verify binary provenance then run: fabrial trust pillar %s", bin),
 		WhyOneLiner:    fmt.Sprintf("The %s binary on disk does not match its pinned SHA-256 digest; Fabrial refuses to execute an unverified or tampered binary.", name),
 		DeepWhy:        fmt.Sprintf("Go debug/buildinfo prevents accidental name collisions, while SHA-256 pinning cryptographically blocks forged or trojanized %s binaries. Re-pin only after confirming a legitimate upgrade.", bin),
-		References:     []string{"docs/use-cases/07-optional-pillar-discovery.md"},
+		References:     []string{"README.md"},
 		ExitCode:       ExitCodeRequiredMissing,
 	}
 }
 
 // NewUnpinnedPillarError constructs a calm UB-CLI-v2 fail-closed FixForwardError (exit 126)
 // when strict_pillar_pinning: true is active and a pillar has no SHA-256 pin.
-func NewUnpinnedPillarError(p OptionalPillar, binaryPath string) *ux.FixForwardError {
+func NewUnpinnedPillarError(p Pillar, binaryPath string) *ux.FixForwardError {
 	name := p.DisplayName()
 	bin := string(p)
 	return &ux.FixForwardError{
@@ -448,7 +420,7 @@ func NewUnpinnedPillarError(p OptionalPillar, binaryPath string) *ux.FixForwardE
 		RemediationCmd: fmt.Sprintf("fabrial trust pillar %s", bin),
 		WhyOneLiner:    fmt.Sprintf("strict_pillar_pinning: true requires every loaded %s binary to match an explicit SHA-256 digest pin.", name),
 		DeepWhy:        "Strict pinning prevents an adversary with local PATH write access from dropping a freshly compiled Go binary claiming our module path.",
-		References:     []string{"docs/use-cases/07-optional-pillar-discovery.md"},
+		References:     []string{"README.md"},
 		ExitCode:       ExitCodeRequiredMissing,
 	}
 }

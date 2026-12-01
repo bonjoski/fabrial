@@ -57,16 +57,16 @@ func TestLauncher_SessionLaunch(t *testing.T) {
 	_ = os.Remove(DefaultSessionFilePath())
 }
 
-func TestLauncher_OptionalPillars_3StateContract(t *testing.T) {
+func TestLauncher_ProxyAndPillarPinningContract(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("skipping session launch test on windows: requires /bin/sh")
 	}
 
-	t.Run("State1_NoHalfshard_NoDeadHTTPProxyInjected", func(t *testing.T) {
+	t.Run("NoExplicitProxy_NoDeadHTTPProxyInjected", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		emptyBin := t.TempDir()
 		workDir := t.TempDir()
-		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}
+		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}
 		sm := NewSessionManager(WithPillarResolver(resolver))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -77,7 +77,7 @@ func TestLauncher_OptionalPillars_3StateContract(t *testing.T) {
 			TargetCommand: "/bin/sh",
 			TargetArgs: []string{
 				"-c",
-				"if [ -n \"$HTTP_PROXY\" ] || [ -n \"$SOVEREIGN_HALFSHARD_ACTIVE\" ]; then exit 2; fi; if [ \"$FABRIAL_SESSION_ACTIVE\" != \"1\" ]; then exit 1; fi",
+				"if [ -n \"$HTTP_PROXY\" ]; then exit 2; fi; if [ \"$FABRIAL_SESSION_ACTIVE\" != \"1\" ]; then exit 1; fi",
 			},
 			TTL:            10 * time.Minute,
 			UseAirlock:     false,
@@ -86,21 +86,21 @@ func TestLauncher_OptionalPillars_3StateContract(t *testing.T) {
 			PillarResolver: resolver,
 		}
 		if err := LaunchSession(ctx, sm, cfg); err != nil {
-			t.Fatalf("State 1 LaunchSession failed (dead proxy may have been injected): %v", err)
+			t.Fatalf("LaunchSession failed (unexpected proxy may have been injected): %v", err)
 		}
 		sessions := sm.ActiveSessions()
 		if len(sessions) != 1 {
 			t.Fatalf("expected 1 active session, got %d", len(sessions))
 		}
-		if sessions[0].Environment["HTTP_PROXY"] != "" || sessions[0].Environment["SOVEREIGN_HALFSHARD_ACTIVE"] != "" {
-			t.Fatalf("State 1: unexpected Halfshard proxy env injected: %+v", sessions[0].Environment)
+		if sessions[0].Environment["HTTP_PROXY"] != "" {
+			t.Fatalf("unexpected HTTP_PROXY env injected: %+v", sessions[0].Environment)
 		}
 	})
 
-	t.Run("State2_HalfshardInstalled_AutoWired", func(t *testing.T) {
+	t.Run("ExplicitProxy_InjectedCleanly", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		resolver := &pillars.Resolver{
-			Lookup:            pillars.StaticLookup(map[string]string{"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard"}),
+			Lookup:            pillars.LookupInPATH(t.TempDir()),
 			DisableTrustStore: true,
 		}
 		sm := NewSessionManager(WithPillarResolver(resolver))
@@ -113,27 +113,29 @@ func TestLauncher_OptionalPillars_3StateContract(t *testing.T) {
 			TargetCommand: "/bin/sh",
 			TargetArgs: []string{
 				"-c",
-				"if [ \"$SOVEREIGN_HALFSHARD_ACTIVE\" != \"1\" ] || [ -z \"$HTTP_PROXY\" ]; then exit 3; fi",
+				"if [ \"$HTTP_PROXY\" != \"http://127.0.0.1:8443\" ]; then exit 3; fi",
 			},
 			TTL:            10 * time.Minute,
+			ProxyAddr:      "127.0.0.1:8443",
 			UseAirlock:     false,
 			Biometric:      false,
 			WorkDir:        t.TempDir(),
 			PillarResolver: resolver,
 		}
 		if err := LaunchSession(ctx, sm, cfg); err != nil {
-			t.Fatalf("State 2 LaunchSession failed: %v", err)
+			t.Fatalf("LaunchSession with explicit ProxyAddr failed: %v", err)
 		}
 	})
 
-	t.Run("State3_RequireHalfshardOrStormcageMissing_FailClosedExit126", func(t *testing.T) {
+	t.Run("PinnedPillarMissing_FailClosedExit126", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		emptyBin := t.TempDir()
 		workDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\nrequire_halfshard: true\n"), 0644); err != nil {
+		digest := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\npillar_digests:\n  airlock: \""+digest+"\"\n"), 0644); err != nil {
 			t.Fatalf("write fabrial.yaml: %v", err)
 		}
-		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}
+		resolver := &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}
 		sm := NewSessionManager(WithPillarResolver(resolver))
 
 		err := LaunchSession(context.Background(), sm, LaunchConfig{
@@ -144,20 +146,22 @@ func TestLauncher_OptionalPillars_3StateContract(t *testing.T) {
 			PillarResolver: resolver,
 		})
 		if err == nil {
-			t.Fatal("FAIL-OPEN: expected LaunchSession to fail closed when require_halfshard: true and halfshard is missing")
+			t.Fatal("FAIL-OPEN: expected LaunchSession to fail closed when pinned airlock is missing")
 		}
 		var ffe *ux.FixForwardError
 		if !errors.As(err, &ffe) || ffe.ExitCode != pillars.ExitCodeRequiredMissing {
 			t.Fatalf("expected FixForwardError exit 126, got %v", err)
 		}
 
-		// Also verify BeginSession fails closed directly when RequireStormcage is true
+		// Also verify BeginSession fails closed directly when PillarRequirements pins a missing binary
 		_, beginErr := sm.BeginSession(context.Background(), SessionConfig{
-			RequireStormcage: true,
-			PillarResolver:   resolver,
+			PillarResolver: resolver,
+			PillarRequirements: &pillars.Requirements{
+				PillarDigests: map[string]string{"argus": digest},
+			},
 		})
 		if !errors.As(beginErr, &ffe) || ffe.ExitCode != pillars.ExitCodeRequiredMissing {
-			t.Fatalf("expected BeginSession FixForwardError exit 126 for missing required Stormcage, got %v", beginErr)
+			t.Fatalf("expected BeginSession FixForwardError exit 126 for missing pinned argus, got %v", beginErr)
 		}
 	})
 }

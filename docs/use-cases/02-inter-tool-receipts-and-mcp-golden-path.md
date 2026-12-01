@@ -1,7 +1,7 @@
 # Use Case 02: Inter-Tool `BLPR-v1` Receipts & Multi-IDE MCP Golden Path
 
 > **Workflow:** Fresh workstation → wire canonical `UB-MCP-v1` servers into Antigravity, Claude Code, Cursor, and Super.Engineering → run local tools with opaque `locksmith` secret leases → cryptographically verify signed `BLPR-v1` receipts with `fabrial receipt verify`.  
-> **Scope:** 100% local single-developer workstation DevEx (zero Kubernetes control plane, zero cloud SaaS telemetry, PANW Safe Harbor compliant).
+> **Scope:** 100% local single-developer workstation DevEx (zero Kubernetes control plane, zero cloud SaaS telemetry, 100% Local Safe Harbor compliant).
 
 ---
 

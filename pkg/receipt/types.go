@@ -70,9 +70,8 @@ var (
 		"soulcaster": {},
 		"bomhound":   {},
 		"conjoiner":  {},
-		"halfshard":  {},
-		"stormcage":  {},
 		"tinmind":    {},
+		"oathgate":   {},
 		"flightdeck": {},
 		"fabrial":    {},
 	}

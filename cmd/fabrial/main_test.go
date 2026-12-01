@@ -43,40 +43,21 @@ func captureOutput(f func()) string {
 }
 
 func TestFabrial_PrintVersion(t *testing.T) {
-	t.Run("State1_AbsentAndUnrequired", func(t *testing.T) {
-		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
-		defer restore()
+	restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
+	defer restore()
 
-		out := captureOutput(func() {
-			printVersion()
-		})
-
-		if !strings.Contains(out, "Fabrial Unified Fabric") {
-			t.Fatalf("expected Fabrial header in version output, got: %s", out)
-		}
-		if !strings.Contains(out, "Locksmith") || !strings.Contains(out, "Aegisbox") || !strings.Contains(out, "Argus") {
-			t.Fatalf("version output missing core pillars: %s", out)
-		}
-		if strings.Contains(out, "Halfshard") || strings.Contains(out, "Stormcage") {
-			t.Fatalf("State 1: version output leaked absent optional pillars:\n%s", out)
-		}
+	out := captureOutput(func() {
+		printVersion()
 	})
 
-	t.Run("State2_Installed", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
-		restore := pillars.SetDefaultLookup(pillars.StaticLookup(map[string]string{
-			"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-			"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-		}))
-		defer restore()
-
-		out := captureOutput(func() {
-			printVersion()
-		})
-		if !strings.Contains(out, "Halfshard") || !strings.Contains(out, "Stormcage") {
-			t.Fatalf("State 2: expected Halfshard and Stormcage in version output:\n%s", out)
+	if !strings.Contains(out, "Fabrial Unified Fabric") {
+		t.Fatalf("expected Fabrial header in version output, got: %s", out)
+	}
+	for _, pillar := range []string{"Airlock", "Aegisbox", "Argus", "Locksmith", "Conjoiner", "Soulcaster", "Bomhound"} {
+		if !strings.Contains(out, pillar) {
+			t.Fatalf("version output missing public pillar %q: %s", pillar, out)
 		}
-	})
+	}
 }
 
 func TestFabrial_PrintUsage(t *testing.T) {
@@ -93,20 +74,20 @@ func TestFabrial_PrintUsage(t *testing.T) {
 	if !strings.Contains(out, "--profile agent") || !strings.Contains(out, "--microvm") {
 		t.Fatalf("usage missing key execution flags: %s", out)
 	}
-	if strings.Contains(out, "Halfshard") || strings.Contains(out, "Stormcage") || strings.Contains(out, "HTTP_PROXY") {
-		t.Fatalf("State 1: usage output should not mention Halfshard, Stormcage, or HTTP_PROXY:\n%s", out)
+	if strings.Contains(out, "HTTP_PROXY") {
+		t.Fatalf("usage output should not mention HTTP_PROXY:\n%s", out)
 	}
 }
 
 func TestFabrial_Doctor(t *testing.T) {
-	t.Run("State1_AbsentOptionalPillarsOmitted", func(t *testing.T) {
+	t.Run("ReportsAllPublicPillars", func(t *testing.T) {
 		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 		defer restore()
 
 		var stdout, stderr bytes.Buffer
 		code := runDoctor([]string{}, t.TempDir(), &stdout, &stderr)
 		if code != 0 {
-			t.Fatalf("State 1: expected exit 0, got %d (stderr: %s)", code, stderr.String())
+			t.Fatalf("expected exit 0, got %d (stderr: %s)", code, stderr.String())
 		}
 		out := stdout.String()
 		if !strings.Contains(out, "Fabrial Universal Security Fabric Diagnostic Suite") {
@@ -114,55 +95,29 @@ func TestFabrial_Doctor(t *testing.T) {
 		}
 		for _, pillar := range []string{"Airlock", "Locksmith", "Aegisbox", "Argus", "Conjoiner", "Soulcaster", "Bomhound"} {
 			if !strings.Contains(out, pillar) {
-				t.Fatalf("doctor output missing core pillar %q: %s", pillar, out)
+				t.Fatalf("doctor output missing public pillar %q: %s", pillar, out)
 			}
-		}
-		if strings.Contains(out, "Halfshard") || strings.Contains(out, "Stormcage") {
-			t.Fatalf("State 1: doctor output leaked absent optional pillars:\n%s", out)
 		}
 	})
 
-	t.Run("State2_InstalledOptionalPillarsShown", func(t *testing.T) {
+	t.Run("PinnedMissing_Exits126", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
-		restore := pillars.SetDefaultLookup(pillars.StaticLookup(map[string]string{
-			"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-			"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-		}))
-		defer restore()
-
-		var stdout, stderr bytes.Buffer
-		code := runDoctor([]string{}, t.TempDir(), &stdout, &stderr)
-		if code != 0 {
-			t.Fatalf("State 2 (unrequired): expected exit 0, got %d (stderr: %s)", code, stderr.String())
-		}
-		out := stdout.String()
-		allPillars := []string{
-			"Airlock", "Locksmith", "Aegisbox", "Argus",
-			"Halfshard", "Conjoiner", "Stormcage", "Soulcaster", "Bomhound",
-		}
-		for _, pillar := range allPillars {
-			if !strings.Contains(out, pillar) {
-				t.Fatalf("doctor output missing pillar %q: %s", pillar, out)
-			}
-		}
-	})
-
-	t.Run("State3_RequiredMissing_Exits126", func(t *testing.T) {
 		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 		defer restore()
 
 		workDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\nrequire_halfshard: true\n"), 0644); err != nil {
+		digest := strings.Repeat("a", 64)
+		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\npillar_digests:\n  airlock: \""+digest+"\"\n"), 0644); err != nil {
 			t.Fatalf("write fabrial.yaml: %v", err)
 		}
 
 		var stdout, stderr bytes.Buffer
 		code := runDoctor([]string{}, workDir, &stdout, &stderr)
 		if code != pillars.ExitCodeRequiredMissing {
-			t.Fatalf("FAIL-OPEN: expected exit 126 for missing required Halfshard, got %d (stderr: %s)", code, stderr.String())
+			t.Fatalf("FAIL-OPEN: expected exit 126 for missing pinned Airlock, got %d (stderr: %s)", code, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "require_halfshard") {
-			t.Fatalf("expected FixForwardError mentioning require_halfshard on stderr, got: %s", stderr.String())
+		if !strings.Contains(stderr.String(), "airlock") {
+			t.Fatalf("expected FixForwardError mentioning airlock on stderr, got: %s", stderr.String())
 		}
 
 		// Also verify runPolicy and runExec fail closed with exit 126
@@ -182,10 +137,7 @@ func TestFabrial_Doctor(t *testing.T) {
 
 func TestFabrial_DoctorJSON(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	restore := pillars.SetDefaultLookup(pillars.StaticLookup(map[string]string{
-		"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-		"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-	}))
+	restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 	defer restore()
 
 	var stdout, stderr bytes.Buffer
@@ -202,7 +154,7 @@ func TestFabrial_DoctorJSON(t *testing.T) {
 
 	allPillars := []string{
 		"Airlock", "Locksmith", "Aegisbox", "Argus",
-		"Halfshard", "Conjoiner", "Stormcage", "Soulcaster", "Bomhound",
+		"Conjoiner", "Soulcaster", "Bomhound",
 	}
 	for _, pillar := range allPillars {
 		found := false
@@ -225,15 +177,17 @@ func TestFabrial_DaemonStatus(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := runDaemon([]string{"status"}, t.TempDir(), &stdout, &stderr)
 	if code != 0 {
-		t.Fatalf("State 1: expected daemon status exit 0, got %d", code)
+		t.Fatalf("expected daemon status exit 0, got %d", code)
 	}
 	out := stdout.String()
 
 	if !strings.Contains(out, "Fabrial Resident Daemons Status") {
 		t.Fatalf("unexpected daemon status output: %s", out)
 	}
-	if strings.Contains(out, "Halfshard") || strings.Contains(out, "Stormcage") {
-		t.Fatalf("State 1: daemon status leaked absent optional daemons:\n%s", out)
+	for _, daemon := range []string{"Locksmith", "Argus", "Aegisbox"} {
+		if !strings.Contains(out, daemon) {
+			t.Fatalf("daemon status missing %s:\n%s", daemon, out)
+		}
 	}
 }
 
@@ -417,14 +371,14 @@ func TestReadTextFrom(t *testing.T) {
 }
 
 func TestFabrial_DoctorAirgap(t *testing.T) {
-	t.Run("State1_AirgapJSON_NoOptionalLeak", func(t *testing.T) {
+	t.Run("AirgapJSON_ZeroEgress", func(t *testing.T) {
 		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 		defer restore()
 
 		var stdout, stderr bytes.Buffer
 		code := runDoctor([]string{"--airgap", "--json"}, t.TempDir(), &stdout, &stderr)
 		if code != 0 {
-			t.Fatalf("State 1 airgap: expected exit 0, got %d (stderr: %s)", code, stderr.String())
+			t.Fatalf("airgap: expected exit 0, got %d (stderr: %s)", code, stderr.String())
 		}
 		var rep doctor.AirgapAuditReport
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
@@ -433,27 +387,26 @@ func TestFabrial_DoctorAirgap(t *testing.T) {
 		if !rep.AllPassed || rep.EgressDetected {
 			t.Fatalf("expected passing airgap audit with zero egress, got %+v", rep)
 		}
-		if strings.Contains(stdout.String(), "halfshard") || strings.Contains(stdout.String(), "stormcage") {
-			t.Fatalf("State 1 airgap JSON leaked absent optional pillars:\n%s", stdout.String())
-		}
 	})
 
-	t.Run("State3_AirgapRequiredMissing_Exits126", func(t *testing.T) {
+	t.Run("AirgapPinnedMissing_Exits126", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
 		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 		defer restore()
 
 		workDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\nrequire_halfshard: true\n"), 0644); err != nil {
+		digest := strings.Repeat("a", 64)
+		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\npillar_digests:\n  airlock: \""+digest+"\"\n"), 0644); err != nil {
 			t.Fatalf("write fabrial.yaml: %v", err)
 		}
 
 		var stdout, stderr bytes.Buffer
 		code := runDoctor([]string{"--airgap", "--json"}, workDir, &stdout, &stderr)
 		if code != pillars.ExitCodeRequiredMissing {
-			t.Fatalf("FAIL-OPEN: expected exit 126 in State 3 airgap, got %d (stderr: %s)", code, stderr.String())
+			t.Fatalf("FAIL-OPEN: expected exit 126 for missing pinned airlock in airgap, got %d (stderr: %s)", code, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "require_halfshard") {
-			t.Fatalf("expected FixForwardError mentioning require_halfshard on stderr, got: %s", stderr.String())
+		if !strings.Contains(stderr.String(), "airlock") {
+			t.Fatalf("expected FixForwardError mentioning airlock on stderr, got: %s", stderr.String())
 		}
 	})
 }

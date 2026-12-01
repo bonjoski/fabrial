@@ -917,7 +917,7 @@ func collectOathgateCheckpoints(ctx context.Context, dbPath string) ([]Checkpoin
 	return snaps, status
 }
 
-// collectDoctorHealth reuses fabrial/pkg/doctor.Inspector with 3-state optional pillar discovery.
+// collectDoctorHealth reuses fabrial/pkg/doctor.Inspector.
 func collectDoctorHealth(ctx context.Context, insp *doctor.Inspector, workdir string) ([]PillarHealthSummary, ProviderStatus) {
 	start := time.Now()
 	status := ProviderStatus{Name: "fabrial-doctor"}

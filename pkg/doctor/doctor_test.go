@@ -30,10 +30,7 @@ func TestDoctor_InspectAll_CanonicalOrdering(t *testing.T) {
 
 	inspector := NewInspector(1 * time.Second)
 	inspector.Resolver = &pillars.Resolver{
-		Lookup: pillars.StaticLookup(map[string]string{
-			"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-			"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-		}),
+		Lookup:            pillars.LookupInPATH(t.TempDir()),
 		DisableTrustStore: true,
 	}
 	inspector.Requirements = &pillars.Requirements{}
@@ -41,7 +38,7 @@ func TestDoctor_InspectAll_CanonicalOrdering(t *testing.T) {
 	results := inspector.InspectAll(ctx, t.TempDir())
 
 	if len(results) != len(CanonicalOrder) {
-		t.Fatalf("expected %d pillar reports in State 2 (all installed), got %d", len(CanonicalOrder), len(results))
+		t.Fatalf("expected %d pillar reports, got %d", len(CanonicalOrder), len(results))
 	}
 
 	for i, pid := range CanonicalOrder {
@@ -51,19 +48,19 @@ func TestDoctor_InspectAll_CanonicalOrdering(t *testing.T) {
 	}
 }
 
-func TestDoctor_OptionalPillars_3StateContract(t *testing.T) {
+func TestDoctor_PinnedPillar_FailClosedContract(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("State1_AbsentAndUnrequired_Invisible", func(t *testing.T) {
+	t.Run("Unpinned_ReportsAllPublicPillars", func(t *testing.T) {
 		emptyBin := t.TempDir()
 		workDir := t.TempDir()
 
 		inspector := NewInspector(500 * time.Millisecond)
-		inspector.Resolver = &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}
+		inspector.Resolver = &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}
 		results := inspector.InspectAll(ctx, workDir)
 
 		if len(results) != len(CoreCanonicalOrder) {
-			t.Fatalf("State 1: expected %d core pillars only, got %d (%+v)", len(CoreCanonicalOrder), len(results), results)
+			t.Fatalf("expected %d public pillars, got %d (%+v)", len(CoreCanonicalOrder), len(results), results)
 		}
 		for i, pid := range CoreCanonicalOrder {
 			if results[i].Pillar != pid {
@@ -71,78 +68,46 @@ func TestDoctor_OptionalPillars_3StateContract(t *testing.T) {
 			}
 		}
 
-		tbl := FormatTable(results)
-		if strings.Contains(tbl, "Halfshard") || strings.Contains(tbl, "Stormcage") {
-			t.Fatalf("State 1: FormatTable leaked absent optional pillars:\n%s", tbl)
-		}
-		jsonBytes, err := FormatJSON(results)
-		if err != nil {
-			t.Fatalf("FormatJSON failed: %v", err)
-		}
-		if strings.Contains(string(jsonBytes), "Halfshard") || strings.Contains(string(jsonBytes), "Stormcage") {
-			t.Fatalf("State 1: FormatJSON leaked absent optional pillars:\n%s", string(jsonBytes))
-		}
 		if ffe := CheckRequiredHealth(results); ffe != nil {
-			t.Fatalf("State 1: unexpected required health error: %v", ffe)
+			t.Fatalf("unexpected required health error when unpinned: %v", ffe)
 		}
 	})
 
-	t.Run("State2_Installed_AutoDiscovered", func(t *testing.T) {
-		inspector := NewInspector(500 * time.Millisecond)
-		inspector.Resolver = &pillars.Resolver{
-			Lookup: pillars.StaticLookup(map[string]string{
-				"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-				"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-			}),
-			DisableTrustStore: true,
-		}
-		results := inspector.InspectAll(ctx, t.TempDir())
-
-		if len(results) != len(CanonicalOrder) {
-			t.Fatalf("State 2: expected %d pillars, got %d", len(CanonicalOrder), len(results))
-		}
-		tbl := FormatTable(results)
-		if !strings.Contains(tbl, "Halfshard") || !strings.Contains(tbl, "Stormcage") {
-			t.Fatalf("State 2: expected Halfshard and Stormcage in FormatTable:\n%s", tbl)
-		}
-		if ffe := CheckRequiredHealth(results); ffe != nil {
-			t.Fatalf("State 2 (unrequired): unexpected required health failure: %v", ffe)
-		}
-	})
-
-	t.Run("State3_RequiredMissing_FailClosedExit126", func(t *testing.T) {
+	t.Run("PinnedMissing_FailClosedExit126", func(t *testing.T) {
 		emptyBin := t.TempDir()
 		workDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\nrequire_halfshard: true\nrequire_stormcage: true\n"), 0644); err != nil {
+		digest := strings.Repeat("a", 64)
+		yamlCfg := "version: \"1\"\npillar_digests:\n  airlock: \"" + digest + "\"\n  argus: \"" + digest + "\"\n"
+		if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte(yamlCfg), 0644); err != nil {
 			t.Fatalf("write fabrial.yaml: %v", err)
 		}
 
 		inspector := NewInspector(500 * time.Millisecond)
-		inspector.Resolver = &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}
+		inspector.Resolver = &pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}
 		results := inspector.InspectAll(ctx, workDir)
 
-		var sawHalfshard, sawStormcage bool
+		var sawAirlock, sawArgus bool
 		for _, r := range results {
-			if r.Pillar == PillarHalfshard {
-				sawHalfshard = true
+			if r.Pillar == PillarAirlock {
+				sawAirlock = true
 				if r.Status != StatusOffline || !r.Required {
-					t.Fatalf("State 3: expected Halfshard OFFLINE+Required, got %+v", r)
+					t.Fatalf("expected Airlock OFFLINE+Required, got %+v", r)
 				}
 			}
-			if r.Pillar == PillarStormcage {
-				sawStormcage = true
+			if r.Pillar == PillarArgus {
+				sawArgus = true
 				if r.Status != StatusOffline || !r.Required {
-					t.Fatalf("State 3: expected Stormcage OFFLINE+Required, got %+v", r)
+					t.Fatalf("expected Argus OFFLINE+Required, got %+v", r)
 				}
 			}
 		}
-		if !sawHalfshard || !sawStormcage {
-			t.Fatalf("State 3: expected both required missing pillars in report, sawHalfshard=%v sawStormcage=%v", sawHalfshard, sawStormcage)
+		if !sawAirlock || !sawArgus {
+			t.Fatalf("expected both pinned missing pillars in report, sawAirlock=%v sawArgus=%v", sawAirlock, sawArgus)
 		}
 
 		ffe := CheckRequiredHealth(results)
 		if ffe == nil {
-			t.Fatal("FAIL-OPEN: expected CheckRequiredHealth to return FixForwardError in State 3")
+			t.Fatal("FAIL-OPEN: expected CheckRequiredHealth to return FixForwardError for missing pinned pillar")
 		}
 		if ffe.ExitCode != pillars.ExitCodeRequiredMissing {
 			t.Fatalf("expected ExitCode 126, got %d", ffe.ExitCode)
@@ -155,10 +120,7 @@ func TestDoctor_FormatTableAndJSON(t *testing.T) {
 
 	inspector := NewInspector(500 * time.Millisecond)
 	inspector.Resolver = &pillars.Resolver{
-		Lookup: pillars.StaticLookup(map[string]string{
-			"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-			"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-		}),
+		Lookup:            pillars.LookupInPATH(t.TempDir()),
 		DisableTrustStore: true,
 	}
 

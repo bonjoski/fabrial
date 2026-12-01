@@ -177,40 +177,25 @@ func (f *Fixer) FixAll(ctx context.Context) ([]FixAction, []PillarHealth) {
 
 // FixPillar remediates a specific named pillar and returns the actions taken with updated health.
 func (f *Fixer) FixPillar(ctx context.Context, pillar PillarID) ([]FixAction, PillarHealth) {
-	if opt, isOpt := pillars.IsOptionalPillar(string(pillar)); isOpt {
+	if p, ok := pillars.IsKnownPillar(string(pillar)); ok {
 		req := f.inspector.resolveRequirements(f.projectDir)
-		res := f.inspector.resolver().Resolve(opt, req)
-		pid := optionalPillarID(opt)
-		role := optionalPillarRole(opt)
-		switch res.State {
-		case pillars.StateAbsent:
-			return []FixAction{
-					{
-						Pillar:      pid,
-						Description: fmt.Sprintf("Optional pillar %s is not installed and not required by policy; skipped", opt.DisplayName()),
-						Success:     true,
-					},
-				}, PillarHealth{
-					Pillar:  pid,
-					Role:    role,
-					Status:  StatusOptional,
-					Details: "Optional pillar not installed (not required by fabrial.yaml)",
-				}
-		case pillars.StateRequiredMissing:
-			return []FixAction{
-					{
-						Pillar:      pid,
-						Description: fmt.Sprintf("Required pillar %s binary missing on PATH (fail-closed)", opt.DisplayName()),
-						Success:     false,
-						Details:     res.Err.Error(),
-					},
-				}, PillarHealth{
-					Pillar:   pid,
-					Role:     role,
-					Status:   StatusOffline,
-					Required: true,
-					Details:  fmt.Sprintf("REQUIRED by fabrial.yaml (%s: true), but %s binary not found on PATH", opt.ConfigField(), string(opt)),
-				}
+		if req.HasPolicyPin(p) {
+			res := f.inspector.resolver().Resolve(p, req)
+			if res.State == pillars.StateRequiredMissing {
+				return []FixAction{
+						{
+							Pillar:      PillarID(p.DisplayName()),
+							Description: fmt.Sprintf("Pinned pillar %s binary missing or mismatched on PATH (fail-closed)", p.DisplayName()),
+							Success:     false,
+							Details:     res.Err.Error(),
+						},
+					}, PillarHealth{
+						Pillar:   PillarID(p.DisplayName()),
+						Status:   StatusOffline,
+						Required: true,
+						Details:  res.Err.Error(),
+					}
+			}
 		}
 	}
 
@@ -224,28 +209,6 @@ func (f *Fixer) FixPillar(ctx context.Context, pillar PillarID) ([]FixAction, Pi
 	return actions, PillarHealth{Pillar: pillar, Status: StatusOffline, Details: "Unknown pillar"}
 }
 
-func optionalPillarID(opt pillars.OptionalPillar) PillarID {
-	switch opt {
-	case pillars.Halfshard:
-		return PillarHalfshard
-	case pillars.Stormcage:
-		return PillarStormcage
-	default:
-		return PillarID(opt.DisplayName())
-	}
-}
-
-func optionalPillarRole(opt pillars.OptionalPillar) string {
-	switch opt {
-	case pillars.Halfshard:
-		return "Secret Redaction & Fail-Closed Wire Guard"
-	case pillars.Stormcage:
-		return "Context & Memory Prompt Firewall"
-	default:
-		return "Optional Security Pillar"
-	}
-}
-
 func (f *Fixer) fixPillarInternal(ctx context.Context, pillar PillarID) []FixAction {
 	switch PillarID(strings.ToLower(string(pillar))) {
 	case "locksmith", PillarLocksmith:
@@ -254,10 +217,6 @@ func (f *Fixer) fixPillarInternal(ctx context.Context, pillar PillarID) []FixAct
 		return f.fixAegisbox(ctx)
 	case "argus", PillarArgus:
 		return f.fixArgus(ctx)
-	case "halfshard", PillarHalfshard:
-		return f.fixHalfshard(ctx)
-	case "stormcage", PillarStormcage:
-		return f.fixStormcage(ctx)
 	case "airlock", PillarAirlock:
 		return f.fixAirlock(ctx)
 	case "conjoiner", PillarConjoiner:
@@ -522,138 +481,6 @@ func (f *Fixer) fixArgus(ctx context.Context) []FixAction {
 	return actions
 }
 
-func (f *Fixer) fixHalfshard(ctx context.Context) []FixAction {
-	var actions []FixAction
-	req := f.inspector.resolveRequirements(f.projectDir)
-	res := f.inspector.resolver().ResolveHalfshard(req)
-	if res.State == pillars.StateAbsent {
-		return actions
-	}
-	if res.State == pillars.StateRequiredMissing {
-		actions = append(actions, FixAction{
-			Pillar:      PillarHalfshard,
-			Description: "Required pillar Halfshard binary missing on PATH (fail-closed)",
-			Success:     false,
-			Details:     res.Err.Error(),
-		})
-		return actions
-	}
-
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		hsDir := filepath.Join(home, ".halfshard")
-		if _, dirErr := SecureDir0700(hsDir); dirErr != nil {
-			actions = append(actions, FixAction{
-				Pillar:      PillarHalfshard,
-				Description: "Refused insecure ~/.halfshard directory",
-				Success:     false,
-				Details:     dirErr.Error(),
-			})
-			return actions
-		}
-	}
-
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:8443")
-	if err == nil {
-		_ = conn.Close()
-		return actions
-	}
-
-	if res.IsActive() && f.daemonManager != nil {
-		if startErr := f.daemonManager.Start(ctx, "Halfshard"); startErr == nil {
-			if f.waitForTCP(ctx, "127.0.0.1:8443", 3*time.Second) {
-				actions = append(actions, FixAction{
-					Pillar:      PillarHalfshard,
-					Description: "Started resident Halfshard wire guard proxy on 127.0.0.1:8443",
-					Success:     true,
-					Details:     "127.0.0.1:8443",
-				})
-			} else {
-				actions = append(actions, FixAction{
-					Pillar:      PillarHalfshard,
-					Description: "Started Halfshard proxy but port did not respond within timeout",
-					Success:     false,
-					Details:     "127.0.0.1:8443",
-				})
-			}
-		} else {
-			actions = append(actions, FixAction{
-				Pillar:      PillarHalfshard,
-				Description: fmt.Sprintf("Failed to start Halfshard proxy: %v", startErr),
-				Success:     false,
-			})
-		}
-	}
-
-	return actions
-}
-
-func (f *Fixer) fixStormcage(ctx context.Context) []FixAction {
-	var actions []FixAction
-	req := f.inspector.resolveRequirements(f.projectDir)
-	res := f.inspector.resolver().ResolveStormcage(req)
-	if res.State == pillars.StateAbsent {
-		return actions
-	}
-	if res.State == pillars.StateRequiredMissing {
-		actions = append(actions, FixAction{
-			Pillar:      PillarStormcage,
-			Description: "Required pillar Stormcage binary missing on PATH (fail-closed)",
-			Success:     false,
-			Details:     res.Err.Error(),
-		})
-		return actions
-	}
-
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		scDir := filepath.Join(home, ".stormcage")
-		if _, dirErr := SecureDir0700(scDir); dirErr != nil {
-			actions = append(actions, FixAction{
-				Pillar:      PillarStormcage,
-				Description: "Refused insecure ~/.stormcage directory",
-				Success:     false,
-				Details:     dirErr.Error(),
-			})
-			return actions
-		}
-	}
-
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:8088")
-	if err == nil {
-		_ = conn.Close()
-		return actions
-	}
-
-	if res.IsActive() && f.daemonManager != nil {
-		if startErr := f.daemonManager.Start(ctx, "Stormcage"); startErr == nil {
-			if f.waitForTCP(ctx, "127.0.0.1:8088", 3*time.Second) {
-				actions = append(actions, FixAction{
-					Pillar:      PillarStormcage,
-					Description: "Started resident Stormcage context firewall daemon on 127.0.0.1:8088",
-					Success:     true,
-					Details:     "127.0.0.1:8088",
-				})
-			} else {
-				actions = append(actions, FixAction{
-					Pillar:      PillarStormcage,
-					Description: "Started Stormcage daemon but port did not respond within timeout",
-					Success:     false,
-					Details:     "127.0.0.1:8088",
-				})
-			}
-		} else {
-			actions = append(actions, FixAction{
-				Pillar:      PillarStormcage,
-				Description: fmt.Sprintf("Failed to start Stormcage daemon: %v", startErr),
-				Success:     false,
-			})
-		}
-	}
-
-	return actions
-}
-
 func (f *Fixer) fixAirlock(_ context.Context) []FixAction {
 	var actions []FixAction
 	home, err := os.UserHomeDir()
@@ -732,24 +559,6 @@ func (f *Fixer) waitForSocket(ctx context.Context, sockPath string, timeout time
 					_ = conn.Close()
 					return true
 				}
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-	return false
-}
-
-func (f *Fixer) waitForTCP(ctx context.Context, addr string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return false
-		default:
-			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-			if err == nil {
-				_ = conn.Close()
-				return true
 			}
 			time.Sleep(100 * time.Millisecond)
 		}

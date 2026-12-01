@@ -132,11 +132,7 @@ func main() {
 }
 
 func printUsage() {
-	req, _ := pillars.LoadRequirements("", ".")
 	envVars := "CONJOINER_TASK_TOKEN, FABRIAL_SESSION_ACTIVE"
-	if pillars.DefaultResolver().ResolveHalfshard(req).IsVisible() {
-		envVars = "HTTP_PROXY, " + envVars
-	}
 	fmt.Printf(`💎 Fabrial — The Sovereign AI Agent Security Fabric
 Ambient Session Broker, Multi-Agent Concurrency Coordinator & Scoped Security Fabric.
 
@@ -213,22 +209,13 @@ Execution Flags:
 }
 
 func printVersion() {
-	req, _ := pillars.LoadRequirements("", ".")
-	res := pillars.DefaultResolver()
-
 	fmt.Printf("💎 Fabrial Unified Fabric v%s\n", version.Version)
 	fmt.Println("Pillars:")
 	fmt.Println("  • Airlock:    Kernel Confinement & Zero-VM Sandbox")
 	fmt.Println("  • Aegisbox:   Hardware MicroVM & Shadow CoW Workspace")
 	fmt.Println("  • Argus:      Pre-Gate AST Inspection & SIEM Telemetry Bus")
 	fmt.Println("  • Locksmith:  Biometric Hardware Vault & ETX Lease Engine")
-	if res.ResolveHalfshard(req).IsVisible() {
-		fmt.Println("  • Halfshard:  Secret Redaction & Fail-Closed Wire Guard Proxy")
-	}
 	fmt.Println("  • Conjoiner:  NIST SP 800-207A Agentic IAM & DPoP Token Broker")
-	if res.ResolveStormcage(req).IsVisible() {
-		fmt.Println("  • Stormcage:  Cross-Agent Context & Memory Firewall")
-	}
 	fmt.Println("  • Soulcaster: Runtime Hermetic Compiler Attestation & SLSA Provenance")
 	fmt.Println("  • Bomhound:   CycloneDX Legal Attribution & Copyright Engine")
 }
@@ -1252,9 +1239,8 @@ func handleSession(args []string) {
 			TTL:                ttl,
 			AllowedScopes:      scopes,
 			BiometricPreflight: biometric,
-			HalfshardProxyAddr: resolvedProxy,
-			RequireHalfshard:   req.IsHalfshardRequired(),
-			RequireStormcage:   req.RequireStormcage,
+			ProxyAddr:          resolvedProxy,
+			PillarRequirements: &req,
 		})
 		if err != nil {
 			if code, ok := renderFixForwardIfPresent(err, os.Stderr, false, false); ok {
@@ -1635,7 +1621,7 @@ func handleRegister(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	fmt.Printf("Registering Fabrial Agent with Stoneward Cloud Control Plane at %s...\n", opts.ServerURL)
+	fmt.Printf("Registering Fabrial Agent with Fabrial Control Plane at %s...\n", opts.ServerURL)
 	authCtx, bundle, toolchain, err := auth.Register(ctx, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Agent registration failed: %v\n", err)
@@ -1721,7 +1707,7 @@ func handleAuthLogin(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	fmt.Printf("Connecting to Stoneward Cloud Control Plane at %s...\n", opts.ServerURL)
+	fmt.Printf("Connecting to Fabrial Control Plane at %s...\n", opts.ServerURL)
 	authCtx, bundle, toolchain, err := auth.Login(ctx, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "❌ Authentication failed: %v\n", err)
@@ -1751,29 +1737,12 @@ func printAuthSummary(verb string, authCtx *auth.FabrialAuthContext, bundle *aut
 		}
 		fmt.Printf("✔ Bearer Token:          %s (saved to ~/.fabrial/auth.json)\n", tokenPreview)
 	}
-	req, _ := pillars.LoadRequirements("", ".")
-	if toolchain != nil {
-		req.RequireHalfshard = req.IsHalfshardRequired() || toolchain.Fabrial.IsHalfshardRequired()
-		req.RequireStormcage = req.RequireStormcage || toolchain.Fabrial.RequireStormcage
-	}
-	res := pillars.DefaultResolver()
-	halfshardVisible := res.ResolveHalfshard(req).IsVisible()
-	stormcageVisible := res.ResolveStormcage(req).IsVisible()
 	toolCount := 8
-	if halfshardVisible {
-		toolCount++
-	}
-	if stormcageVisible {
-		toolCount++
-	}
 
 	fmt.Printf("✔ Policy Bundle:         Version %d (verified Ed25519 signature)\n", bundle.Version)
 	fmt.Printf("✔ Toolchain Policies:    Synchronized across %d active sovereign tools\n", toolCount)
 	fmt.Printf("                         - Argus: %d allowed registries, %d blocked\n", len(toolchain.Argus.AllowedRegistries), len(toolchain.Argus.BlockedRegistries))
 	fmt.Printf("                         - Locksmith: cert issuance=%v, %d domains\n", toolchain.Locksmith.CertIssuanceEnabled, len(toolchain.Locksmith.AllowedCertDomains))
-	if halfshardVisible {
-		fmt.Printf("                         - Halfshard: anti-ssrf=%v, fail-closed=%v\n", toolchain.Halfshard.BlockCloudMetadata, toolchain.Halfshard.FailClosedWireGuard)
-	}
 	fmt.Println(strings.Repeat("─", 75))
 }
 
@@ -1781,7 +1750,7 @@ func handleAuthStatus() {
 	authCtx, bundle, err := auth.Status()
 	if err != nil {
 		fmt.Println("❌ Fabrial is currently unauthenticated.")
-		fmt.Println("   Run 'fabrial auth login' to authenticate with the Stoneward control plane.")
+		fmt.Println("   Run 'fabrial auth login' to authenticate with the Fabrial control plane.")
 		return
 	}
 
@@ -1843,34 +1812,14 @@ func runPolicy(args []string, projectDir string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintln(stdout, "Pulling signed policy bundle from Stoneward control plane...")
+	fmt.Fprintln(stdout, "Pulling signed policy bundle from Fabrial control plane...")
 	bundle, toolchain, err := auth.PullPolicy(insecure)
 	if err != nil {
 		fmt.Fprintf(stderr, "❌ Policy pull failed: %v\n", err)
 		return 1
 	}
 
-	if toolchain != nil {
-		mergedReq := pillars.Requirements{
-			RequireHalfshard: req.IsHalfshardRequired() || toolchain.Fabrial.IsHalfshardRequired(),
-			RequireStormcage: req.RequireStormcage || toolchain.Fabrial.RequireStormcage,
-		}
-		if err := pillars.DefaultResolver().EnforceRequired(mergedReq); err != nil {
-			if code, ok := renderFixForwardIfPresent(err, stderr, false, false); ok {
-				return code
-			}
-			return pillars.ExitCodeRequiredMissing
-		}
-	}
-
-	res := pillars.DefaultResolver()
 	toolCount := 8
-	if res.ResolveHalfshard(req).IsVisible() {
-		toolCount++
-	}
-	if res.ResolveStormcage(req).IsVisible() {
-		toolCount++
-	}
 
 	fmt.Fprintln(stdout, strings.Repeat("─", 75))
 	fmt.Fprintf(stdout, "✔ Policy bundle verified and cached! (Version %d, Tenant: %s)\n", bundle.Version, bundle.TenantID)

@@ -25,56 +25,38 @@ func createFakeDaemonBin(t *testing.T, dir, name string) {
 }
 
 func TestSupervisor_DefaultServicesDefined(t *testing.T) {
-	// State 1: Neither Halfshard nor Stormcage installed & unrequired -> only 3 core daemons
 	emptyBin := t.TempDir()
-	supState1 := NewSupervisor(&pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}, pillars.Requirements{})
-	if len(supState1.Services) != 3 {
-		t.Fatalf("State 1: expected 3 core daemons, got %d", len(supState1.Services))
+	sup := NewSupervisor(&pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true}, pillars.Requirements{})
+	if len(sup.Services) != 3 {
+		t.Fatalf("expected 3 core public daemons, got %d", len(sup.Services))
 	}
 	coreNames := []string{"Locksmith", "Argus", "Aegisbox"}
 	for i, name := range coreNames {
-		if supState1.Services[i].Name != name {
-			t.Errorf("State 1 at index %d: expected %s, got %s", i, name, supState1.Services[i].Name)
-		}
-	}
-	if _, ok := supState1.GetService("Halfshard"); ok {
-		t.Fatalf("State 1: Halfshard service must not be registered when absent & unrequired")
-	}
-	if _, ok := supState1.GetService("Stormcage"); ok {
-		t.Fatalf("State 1: Stormcage service must not be registered when absent & unrequired")
-	}
-
-	// State 2: Both Halfshard and Stormcage installed -> all 5 daemons registered
-	supState2 := NewSupervisor(&pillars.Resolver{
-		Lookup: pillars.StaticLookup(map[string]string{
-			"halfshard": "/opt/homebrew/Cellar/halfshard/0.4.0/bin/halfshard",
-			"stormcage": "/opt/homebrew/Cellar/stormcage/0.4.0/bin/stormcage",
-		}),
-		DisableTrustStore: true,
-	}, pillars.Requirements{})
-	if len(supState2.Services) != 5 {
-		t.Fatalf("State 2: expected 5 daemons, got %d", len(supState2.Services))
-	}
-	allNames := []string{"Locksmith", "Argus", "Aegisbox", "Halfshard", "Stormcage"}
-	for i, name := range allNames {
-		if supState2.Services[i].Name != name {
-			t.Errorf("State 2 at index %d: expected %s, got %s", i, name, supState2.Services[i].Name)
+		if sup.Services[i].Name != name {
+			t.Errorf("at index %d: expected %s, got %s", i, name, sup.Services[i].Name)
 		}
 	}
 
-	// State 3: require_halfshard: true with missing binary -> Halfshard registered as Required and Start fails closed (exit 126)
-	supState3 := NewSupervisor(&pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin)}, pillars.Requirements{RequireHalfshard: true})
-	def, ok := supState3.GetService("Halfshard")
+	// Pinned daemon with missing binary -> Argus registered as Required and Start fails closed (exit 126)
+	supPinned := NewSupervisor(
+		&pillars.Resolver{Lookup: pillars.LookupInPATH(emptyBin), DisableTrustStore: true},
+		pillars.Requirements{
+			PillarDigests: map[string]string{
+				"argus": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			},
+		},
+	)
+	def, ok := supPinned.GetService("Argus")
 	if !ok || !def.Required {
-		t.Fatalf("State 3: expected Halfshard registered with Required=true, got ok=%v def=%+v", ok, def)
+		t.Fatalf("expected Argus registered with Required=true, got ok=%v def=%+v", ok, def)
 	}
-	err := supState3.Start(context.Background(), "Halfshard")
+	err := supPinned.Start(context.Background(), "Argus")
 	if err == nil {
-		t.Fatal("FAIL-OPEN: expected Start(Halfshard) to fail closed in State 3")
+		t.Fatal("FAIL-OPEN: expected Start(Argus) to fail closed when pinned binary is missing")
 	}
 	var ffe *ux.FixForwardError
 	if !errors.As(err, &ffe) || ffe.ExitCode != pillars.ExitCodeRequiredMissing {
-		t.Fatalf("State 3: expected FixForwardError exit 126, got %v", err)
+		t.Fatalf("expected FixForwardError exit 126, got %v", err)
 	}
 }
 
