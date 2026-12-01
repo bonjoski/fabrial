@@ -15,6 +15,7 @@ import (
 
 	airlockDoc "github.com/bonjoski/airlock/pkg/doctor"
 	"github.com/bonjoski/fabrial/pkg/pillars"
+	"github.com/bonjoski/fabrial/pkg/policy"
 	"github.com/bonjoski/fabrial/pkg/router"
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
@@ -45,14 +46,40 @@ const (
 
 // PillarHealth represents the diagnostic report for a single ecosystem component.
 type PillarHealth struct {
-	Pillar     PillarID      `json:"pillar"`
-	Role       string        `json:"role"`
-	Status     Status        `json:"status"`
-	Details    string        `json:"details"`
-	BinaryPath string        `json:"binary_path,omitempty"`
-	SocketPath string        `json:"socket_path,omitempty"`
-	Latency    time.Duration `json:"latency_ns,omitempty"`
-	Required   bool          `json:"required,omitempty"`
+	Pillar      PillarID      `json:"pillar"`
+	Role        string        `json:"role"`
+	Status      Status        `json:"status"`
+	Details     string        `json:"details"`
+	BinaryPath  string        `json:"binary_path,omitempty"`
+	SocketPath  string        `json:"socket_path,omitempty"`
+	Latency     time.Duration `json:"latency_ns,omitempty"`
+	Required    bool          `json:"required,omitempty"`
+	EPVPValid   *bool         `json:"epvp_valid,omitempty"`
+	EPVPDetails string        `json:"epvp_details,omitempty"`
+}
+
+// NewProvenanceBinaryResolver adapts pkg/pillars 3-layer zero-execution binary provenance
+// (Go debug/buildinfo, UID/parent-dir/symlink hygiene, SHA-256 trust pinning) to EPVP binary resolution.
+func NewProvenanceBinaryResolver(res *pillars.Resolver, req pillars.Requirements) policy.BinaryResolverFunc {
+	if res == nil {
+		res = pillars.DefaultResolver()
+	}
+	return func(tool string) (string, error) {
+		if err := policy.ValidateToolName(tool); err != nil {
+			return "", err
+		}
+		if p, ok := pillars.IsKnownPillar(tool); ok {
+			resolved := res.Resolve(p, req)
+			if resolved.IsActive() && resolved.BinaryPath != "" {
+				return resolved.BinaryPath, nil
+			}
+			if resolved.Err != nil {
+				return "", resolved.Err
+			}
+			return "", fmt.Errorf("verified pillar %q is not installed", tool)
+		}
+		return policy.DefaultTrustedBinaryResolver(tool)
+	}
 }
 
 // CanonicalOrder defines the authoritative presentation order for all public security and supply-chain tools.
@@ -161,6 +188,43 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 
 	wg.Wait()
 
+	// Out-of-band EPVP v1 delegated policy validation if fabrial.yaml declares opaque `policies:` blocks.
+	if pol, _, err := policy.LoadPolicy("", projectDir); err == nil && pol != nil && len(pol.Policies) > 0 {
+		validator := policy.NewDelegatedValidator()
+		validator.Timeout = in.Timeout
+		validator.BinaryResolver = NewProvenanceBinaryResolver(res, req)
+		if summary, _ := validator.ValidateAll(ctx, pol); summary != nil {
+			for _, tr := range summary.Results {
+				pid, ok := pillarIDForTool(tr.Tool)
+				if !ok {
+					continue
+				}
+				ph, exists := resultsMap[pid]
+				if !exists {
+					continue
+				}
+				valid := tr.Valid
+				ph.EPVPValid = &valid
+				if tr.Valid {
+					if tr.Cached {
+						ph.EPVPDetails = "EPVP v1 policy valid (cached)"
+					} else if tr.Skipped {
+						ph.EPVPDetails = "EPVP v1 optional policy skipped"
+					} else {
+						ph.EPVPDetails = "EPVP v1 policy valid"
+					}
+				} else {
+					ph.EPVPDetails = tr.Error
+					if ph.Status == StatusReady || ph.Status == StatusOnline {
+						ph.Status = StatusDegraded
+						ph.Details = fmt.Sprintf("%s | EPVP policy invalid: %s", ph.Details, tr.Error)
+					}
+				}
+				resultsMap[pid] = ph
+			}
+		}
+	}
+
 	// Assemble canonical ordered slice
 	ordered := make([]PillarHealth, 0, len(probers))
 	for _, pid := range CanonicalOrder {
@@ -170,6 +234,27 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 	}
 
 	return ordered
+}
+
+func pillarIDForTool(tool string) (PillarID, bool) {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "airlock":
+		return PillarAirlock, true
+	case "locksmith":
+		return PillarLocksmith, true
+	case "aegisbox":
+		return PillarAegisbox, true
+	case "argus":
+		return PillarArgus, true
+	case "conjoiner":
+		return PillarConjoiner, true
+	case "soulcaster":
+		return PillarSoulcaster, true
+	case "bomhound":
+		return PillarBomhound, true
+	default:
+		return "", false
+	}
 }
 
 // CheckRequiredHealth inspects diagnostic results and returns a calm UB-CLI-v2 FixForwardError

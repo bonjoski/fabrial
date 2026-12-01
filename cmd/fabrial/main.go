@@ -1225,6 +1225,10 @@ func handleSession(args []string) {
 
 		wd, _ := os.Getwd()
 		req, _ := pillars.LoadRequirements("", wd)
+		if epvpErr := validateSessionPolicies(context.Background(), wd, req); epvpErr != nil {
+			fmt.Fprintf(os.Stderr, "❌ Session aborted (fail-closed): %v\n", epvpErr)
+			os.Exit(1)
+		}
 		resolvedProxy, proxyErr := session.ResolveSessionProxyAddr(proxyAddr, explicitProxy, pillars.DefaultResolver(), req)
 		if proxyErr != nil {
 			if code, ok := renderFixForwardIfPresent(proxyErr, os.Stderr, false, false); ok {
@@ -1785,6 +1789,15 @@ func handlePolicy(args []string) {
 }
 
 func runPolicy(args []string, projectDir string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "manifest":
+			return runPolicyManifest(args[1:], stdout, stderr)
+		case "validate":
+			return runPolicyValidate(args[1:], projectDir, os.Stdin, stdout, stderr)
+		}
+	}
+
 	req, reqErr := pillars.LoadRequirements("", projectDir)
 	if reqErr == nil {
 		if err := pillars.DefaultResolver().EnforceRequired(req); err != nil {

@@ -552,6 +552,11 @@ func Route(opts *ExecutionOptions, cmdArgs []string) (*Decision, error) {
 		return nil, fmt.Errorf("unsupported tier: %v", selectedTier)
 	}
 
+	// Zero-hop-tax ambient handoff of pre-validated opaque downstream policy blocks (EPVP v1).
+	if pol != nil && len(pol.Policies) > 0 {
+		injectedEnv = append(injectedEnv, pol.EnvBindings()...)
+	}
+
 	return &Decision{
 		Tier:        selectedTier,
 		Engine:      targetEngine,

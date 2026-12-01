@@ -1,0 +1,133 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "fabrial",
+  "display_name": "Fabrial Multi-Tier Security Fabric & Agent Router",
+  "version": "0.7.11",
+  "description": "Dynamic multi-tier workstation router, ambient session broker, and EPVP v1 delegated policy orchestrator.",
+  "category": "orchestration",
+  "documentation_url": "https://github.com/bonjoski/fabrial/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": ["default_tier"],
+    "additionalProperties": false,
+    "properties": {
+      "default_tier": {
+        "type": "string",
+        "enum": ["aegisbox", "airlock"],
+        "enum_order": ["aegisbox", "airlock"],
+        "default": "airlock",
+        "description": "Default execution isolation tier when no explicit routing rule matches",
+        "merge_strategy": "most_restrictive",
+        "ui": {
+          "widget": "select",
+          "label": "Default Isolation Tier"
+        }
+      },
+      "required_tiers": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "default": {
+          "npm install": "aegisbox",
+          "pip install": "aegisbox",
+          "cargo build": "aegisbox",
+          "docker build": "aegisbox",
+          "git": "airlock"
+        },
+        "description": "Command-prefix to minimum isolation tier overrides",
+        "merge_strategy": "override",
+        "ui": {
+          "widget": "key_value",
+          "label": "Required Tiers"
+        }
+      },
+      "biometric_preflight_amortized": {
+        "type": "boolean",
+        "default": true,
+        "description": "Amortize biometric secret preflight leases per agent session",
+        "merge_strategy": "fail_closed_and",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Amortized Biometric Preflight"
+        }
+      },
+      "circuit_breaker_enabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "Enable per-session circuit breaker killswitch on security breaches",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Circuit Breaker Enabled"
+        }
+      },
+      "max_subagent_workers": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 32,
+        "default": 8,
+        "description": "Maximum concurrent parallel subagent workers permitted per workstation",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Max Subagent Workers"
+        }
+      },
+      "escalate_shell_builtins": {
+        "type": "boolean",
+        "default": true,
+        "description": "Automatically escalate shell wrapper invocations to Tier 2 microVM",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Escalate Shell Builtins"
+        }
+      },
+      "fail_closed_on_error": {
+        "type": "boolean",
+        "default": true,
+        "description": "Abort execution fail-closed when any mandatory pillar or validator fails",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Fail Closed On Error"
+        }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "default_tier": "airlock",
+      "required_tiers": {
+        "npm install": "aegisbox",
+        "pip install": "aegisbox",
+        "cargo build": "aegisbox",
+        "docker build": "aegisbox",
+        "git": "airlock"
+      },
+      "biometric_preflight_amortized": true,
+      "circuit_breaker_enabled": true,
+      "max_subagent_workers": 8,
+      "escalate_shell_builtins": true,
+      "fail_closed_on_error": true
+    },
+    "hardened": {
+      "default_tier": "aegisbox",
+      "required_tiers": {
+        "npm install": "aegisbox",
+        "pip install": "aegisbox",
+        "cargo build": "aegisbox",
+        "docker build": "aegisbox",
+        "git": "airlock"
+      },
+      "biometric_preflight_amortized": false,
+      "circuit_breaker_enabled": true,
+      "max_subagent_workers": 4,
+      "escalate_shell_builtins": true,
+      "fail_closed_on_error": true
+    }
+  }
+}

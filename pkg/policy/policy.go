@@ -3,9 +3,12 @@
 package policy
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -155,20 +158,111 @@ type SupplyChainConfig struct {
 	RetainCopyrightNotices bool   `yaml:"retain_copyright_notices,omitempty" json:"retain_copyright_notices,omitempty"`
 }
 
-// Policy defines the standardized schema for fabrial.yaml.
+// Policy defines the standardized schema for fabrial.yaml (v1 and v2).
+// In v2, downstream tool policies live under `policies:` as opaque raw JSON blocks
+// validated out-of-band via EPVP v1 rather than typed Go structs in Fabrial.
 type Policy struct {
-	Version             string             `yaml:"version" json:"version"`
-	Name                string             `yaml:"name,omitempty" json:"name,omitempty"`
-	DefaultTier         Tier               `yaml:"default_tier,omitempty" json:"default_tier,omitempty"`
-	StrictPillarPinning bool               `yaml:"strict_pillar_pinning,omitempty" json:"strict_pillar_pinning,omitempty"`
-	PillarDigests       map[string]string  `yaml:"pillar_digests,omitempty" json:"pillar_digests,omitempty"`
-	Tier1               TierDefinition     `yaml:"tier1,omitempty" json:"tier1,omitempty"`
-	Tier2               TierDefinition     `yaml:"tier2,omitempty" json:"tier2,omitempty"`
-	Routing             *RoutingConfig     `yaml:"routing,omitempty" json:"routing,omitempty"`
-	Rules               []Rule             `yaml:"rules,omitempty" json:"rules,omitempty"`
-	Attestation         *AttestationConfig `yaml:"attestation,omitempty" json:"attestation,omitempty"`
-	IAM                 *IAMConfig         `yaml:"iam,omitempty" json:"iam,omitempty"`
-	SupplyChain         *SupplyChainConfig `yaml:"supply_chain,omitempty" json:"supply_chain,omitempty"`
+	Version             string                     `yaml:"version" json:"version"`
+	Name                string                     `yaml:"name,omitempty" json:"name,omitempty"`
+	DefaultTier         Tier                       `yaml:"default_tier,omitempty" json:"default_tier,omitempty"`
+	StrictPillarPinning bool                       `yaml:"strict_pillar_pinning,omitempty" json:"strict_pillar_pinning,omitempty"`
+	PillarDigests       map[string]string          `yaml:"pillar_digests,omitempty" json:"pillar_digests,omitempty"`
+	Tier1               TierDefinition             `yaml:"tier1,omitempty" json:"tier1,omitempty"`
+	Tier2               TierDefinition             `yaml:"tier2,omitempty" json:"tier2,omitempty"`
+	Routing             *RoutingConfig             `yaml:"routing,omitempty" json:"routing,omitempty"`
+	Rules               []Rule                     `yaml:"rules,omitempty" json:"rules,omitempty"`
+	// Policies holds opaque JSON configuration blocks for downstream tools (fabrial.yaml v2).
+	Policies            map[string]json.RawMessage `yaml:"-" json:"policies,omitempty"`
+	// OptionalPolicies marks tool names inside Policies that may be skipped when uninstalled.
+	OptionalPolicies    map[string]bool            `yaml:"optional_policies,omitempty" json:"optional_policies,omitempty"`
+	// RawPolicies captures YAML `policies:` blocks prior to canonical JSON normalization.
+	RawPolicies         map[string]any             `yaml:"policies,omitempty" json:"-"`
+	// Deprecated: use Policies["soulcaster"] (fabrial.yaml v2).
+	Attestation         *AttestationConfig         `yaml:"attestation,omitempty" json:"attestation,omitempty"`
+	// Deprecated: use Policies["conjoiner"] (fabrial.yaml v2).
+	IAM                 *IAMConfig                 `yaml:"iam,omitempty" json:"iam,omitempty"`
+	// Deprecated: use Policies["bomhound"] (fabrial.yaml v2).
+	SupplyChain         *SupplyChainConfig         `yaml:"supply_chain,omitempty" json:"supply_chain,omitempty"`
+}
+
+// IsPolicyOptional reports whether tool is explicitly marked optional when uninstalled.
+func (p *Policy) IsPolicyOptional(tool string) bool {
+	if p == nil || len(p.OptionalPolicies) == 0 {
+		return false
+	}
+	return p.OptionalPolicies[strings.ToLower(strings.TrimSpace(tool))]
+}
+
+// NormalizePolicies converts RawPolicies parsed from YAML into canonical compact JSON blocks
+// stored in Policies. Any top-level boolean `"optional": true` marker inside a YAML policy block
+// is extracted into OptionalPolicies so downstream strict PPMS schemas remain unpolluted.
+func (p *Policy) NormalizePolicies() error {
+	if p == nil || len(p.RawPolicies) == 0 {
+		return nil
+	}
+	if p.Policies == nil {
+		p.Policies = make(map[string]json.RawMessage, len(p.RawPolicies))
+	}
+	for rawTool, val := range p.RawPolicies {
+		tool := strings.ToLower(strings.TrimSpace(rawTool))
+		if err := ValidateToolName(tool); err != nil {
+			return err
+		}
+		if m, ok := val.(map[string]any); ok {
+			copied := make(map[string]any, len(m))
+			for k, v := range m {
+				if k == "optional" {
+					if opt, isBool := v.(bool); isBool && opt {
+						if p.OptionalPolicies == nil {
+							p.OptionalPolicies = make(map[string]bool)
+						}
+						p.OptionalPolicies[tool] = true
+						continue
+					}
+				}
+				copied[k] = v
+			}
+			val = copied
+		}
+		b, err := json.Marshal(val)
+		if err != nil {
+			return fmt.Errorf("failed to marshal opaque policy block for %q: %w", tool, err)
+		}
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, b); err != nil {
+			return fmt.Errorf("failed to compact policy JSON for %q: %w", tool, err)
+		}
+		p.Policies[tool] = json.RawMessage(buf.Bytes())
+	}
+	return nil
+}
+
+// EnvBindings emits zero-hop-tax BONJOSKI_POLICY_<TOOL>=<compact_json> environment bindings
+// for every valid opaque downstream policy block configured on p.
+func (p *Policy) EnvBindings() []string {
+	if p == nil || len(p.Policies) == 0 {
+		return nil
+	}
+	tools := make([]string, 0, len(p.Policies))
+	for tool := range p.Policies {
+		tools = append(tools, tool)
+	}
+	sort.Strings(tools)
+
+	out := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		cleanTool := strings.ToLower(strings.TrimSpace(tool))
+		if err := ValidateToolName(cleanTool); err != nil {
+			continue
+		}
+		compact, err := compactJSON(p.Policies[tool])
+		if err != nil || len(compact) == 0 || len(compact) > MaxEnvPolicyBytes {
+			continue
+		}
+		envName := "BONJOSKI_POLICY_" + strings.ToUpper(strings.ReplaceAll(cleanTool, "-", "_"))
+		out = append(out, envName+"="+string(compact))
+	}
+	return out
 }
 
 // GetDefaultTier returns the configured default tier or Tier1 if unspecified.
@@ -626,6 +720,9 @@ func LoadFromFile(filePath string) (*Policy, error) {
 	var p Policy
 	if err := yaml.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("failed to parse policy file %s: %w", filePath, err)
+	}
+	if err := p.NormalizePolicies(); err != nil {
+		return nil, fmt.Errorf("invalid policies section in %s: %w", filePath, err)
 	}
 
 	return &p, nil

@@ -284,24 +284,72 @@ func DefaultToolchainPolicies() ToolchainPolicies {
 
 // PolicyRule defines specific constraints enforced by the local client sandbox.
 type PolicyRule struct {
-	AllowedTools     []string          `json:"allowed_tools"`
-	BlockedSyscalls  []string          `json:"blocked_syscalls"`
-	RestrictedPaths  []string          `json:"restricted_paths"`
-	RequiredTiers    map[string]string `json:"required_tiers"`     // command prefix -> "airlock" | "aegisbox"
-	BlockLoopbackNet bool              `json:"block_loopback_net"` // Block localhost/127.0.0.1 against CVE-2026-25253
-	Tools            ToolchainPolicies `json:"tools"`
+	AllowedTools     []string                   `json:"allowed_tools"`
+	BlockedSyscalls  []string                   `json:"blocked_syscalls"`
+	RestrictedPaths  []string                   `json:"restricted_paths"`
+	RequiredTiers    map[string]string          `json:"required_tiers"`     // command prefix -> "airlock" | "aegisbox"
+	BlockLoopbackNet bool                       `json:"block_loopback_net"` // Block localhost/127.0.0.1 against CVE-2026-25253
+	// Policies holds opaque per-tool JSON policy blocks validated out-of-band via EPVP v1.
+	Policies         map[string]json.RawMessage `json:"policies,omitempty"`
+	// Deprecated: prefer opaque Policies map[string]json.RawMessage (EPVP v1).
+	Tools            ToolchainPolicies          `json:"tools"`
 }
 
 // PolicyBundle represents an immutable, signed organizational policy package.
 type PolicyBundle struct {
-	TenantID        string             `json:"tenant_id"`
-	Version         int64              `json:"version"`
-	CreatedAt       time.Time          `json:"created_at"`
-	ValidUntil      time.Time          `json:"valid_until"`
-	Rule            PolicyRule         `json:"rule"`
-	Toolchain       *ToolchainPolicies `json:"toolchain,omitempty"`
-	SignerPublicKey []byte             `json:"signer_public_key"`
-	Signature       []byte             `json:"signature,omitempty"`
+	TenantID        string                     `json:"tenant_id"`
+	Version         int64                      `json:"version"`
+	CreatedAt       time.Time                  `json:"created_at"`
+	ValidUntil      time.Time                  `json:"valid_until"`
+	Rule            PolicyRule                 `json:"rule"`
+	// Policies carries opaque tool-owned JSON policy blocks (EPVP v1).
+	Policies        map[string]json.RawMessage `json:"policies,omitempty"`
+	// Deprecated: prefer opaque Policies map[string]json.RawMessage (EPVP v1).
+	Toolchain       *ToolchainPolicies         `json:"toolchain,omitempty"`
+	SignerPublicKey []byte                     `json:"signer_public_key"`
+	Signature       []byte                     `json:"signature,omitempty"`
+}
+
+// EffectivePolicies returns the bundle's opaque per-tool JSON policy blocks.
+// If the bundle uses the v2 Policies map (top-level or inside Rule), it is returned directly;
+// otherwise legacy ToolchainPolicies are projected into opaque JSON blocks for backward compatibility.
+func (p *PolicyBundle) EffectivePolicies() (map[string]json.RawMessage, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if len(p.Policies) > 0 {
+		out := make(map[string]json.RawMessage, len(p.Policies))
+		for k, v := range p.Policies {
+			out[k] = v
+		}
+		return out, nil
+	}
+	if len(p.Rule.Policies) > 0 {
+		out := make(map[string]json.RawMessage, len(p.Rule.Policies))
+		for k, v := range p.Rule.Policies {
+			out[k] = v
+		}
+		return out, nil
+	}
+	var src *ToolchainPolicies
+	if p.Toolchain != nil {
+		src = p.Toolchain
+	} else if hasSignedRuleToolchain(p.Rule.Tools) {
+		t := p.Rule.Tools
+		src = &t
+	}
+	if src == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return nil, err
+	}
+	var projected map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &projected); err != nil {
+		return nil, err
+	}
+	return projected, nil
 }
 
 func canonicalDigest(bundle *PolicyBundle) ([]byte, error) {

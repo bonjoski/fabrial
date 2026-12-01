@@ -1,0 +1,274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "title": "Project Policy Manifest Specification v1 (PPMS v1)",
+  "description": "Canonical meta-schema governing per-tool policy manifests (policy.manifest.json) and Ecosystem Policy Validation Protocol (EPVP v1) wire contracts across the bonjoski sovereign toolchain.",
+  "type": "object",
+  "required": [
+    "manifest_version",
+    "tool",
+    "display_name",
+    "version",
+    "description",
+    "category",
+    "schema",
+    "defaults"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "Canonical PPMS v1 meta-schema URI"
+    },
+    "manifest_version": {
+      "const": "1.0",
+      "description": "PPMS specification version"
+    },
+    "epvp_version": {
+      "const": "1.0",
+      "description": "Supported EPVP runtime validation wire protocol version"
+    },
+    "tool": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{1,31}$",
+      "description": "Canonical lowercase tool identifier matching its CLI binary name"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "description": "Human-readable tool display title"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)?$",
+      "description": "Semantic version of the tool emitting this manifest"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "Concise summary of the tool's security responsibility"
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "isolation_runtime",
+        "supply_chain",
+        "identity_and_secrets",
+        "orchestration",
+        "attestation",
+        "redaction_and_network",
+        "prompt_and_memory_firewall",
+        "observability"
+      ],
+      "description": "Functional security layer category"
+    },
+    "documentation_url": {
+      "type": "string",
+      "format": "uri",
+      "description": "URL to tool-specific policy documentation"
+    },
+    "schema": {
+      "$ref": "#/$defs/policyObjectSchema"
+    },
+    "defaults": {
+      "type": "object",
+      "required": ["baseline"],
+      "properties": {
+        "baseline": {
+          "type": "object",
+          "description": "Default fail-closed baseline policy configuration"
+        },
+        "hardened": {
+          "type": "object",
+          "description": "Strict hardened policy profile"
+        }
+      },
+      "additionalProperties": {
+        "type": "object"
+      }
+    }
+  },
+  "$defs": {
+    "mergeStrategy": {
+      "type": "string",
+      "enum": [
+        "union",
+        "intersection",
+        "fail_closed_or",
+        "fail_closed_and",
+        "most_restrictive",
+        "min",
+        "max",
+        "override"
+      ]
+    },
+    "uiHint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "widget": {
+          "type": "string",
+          "enum": [
+            "text",
+            "number",
+            "checkbox",
+            "select",
+            "tag_list",
+            "path_list",
+            "key_value",
+            "json"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "help": {
+          "type": "string",
+          "maxLength": 300
+        }
+      }
+    },
+    "propertySpec": {
+      "type": "object",
+      "required": ["type", "description", "merge_strategy"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["string", "integer", "number", "boolean", "array", "object"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "default": {},
+        "enum": {
+          "type": "array",
+          "minItems": 1
+        },
+        "enum_order": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" },
+          "description": "Ordered list from MOST restrictive (index 0) to LEAST restrictive for merge_strategy=most_restrictive"
+        },
+        "minimum": { "type": "number" },
+        "maximum": { "type": "number" },
+        "minLength": { "type": "integer", "minimum": 0 },
+        "maxLength": { "type": "integer", "minimum": 1 },
+        "pattern": {
+          "type": "string",
+          "description": "RE2-compatible linear-time regular expression (no backtracking)"
+        },
+        "items": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": ["string", "integer", "number", "boolean"]
+            },
+            "pattern": { "type": "string" },
+            "enum": { "type": "array" }
+          },
+          "additionalProperties": false
+        },
+        "additionalProperties": {
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": ["string", "integer", "number", "boolean"]
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "merge_strategy": {
+          "$ref": "#/$defs/mergeStrategy"
+        },
+        "ui": {
+          "$ref": "#/$defs/uiHint"
+        }
+      }
+    },
+    "policyObjectSchema": {
+      "type": "object",
+      "required": ["type", "properties"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "object"
+        },
+        "required": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "additionalProperties": {
+          "type": "boolean",
+          "default": false
+        },
+        "properties": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/propertySpec"
+          }
+        }
+      }
+    },
+    "epvpRequest": {
+      "type": "object",
+      "required": ["protocol_version", "tool", "policy"],
+      "additionalProperties": false,
+      "properties": {
+        "protocol_version": { "const": "1.0" },
+        "tool": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,31}$"
+        },
+        "policy": {
+          "type": "object"
+        }
+      }
+    },
+    "epvpValidationError": {
+      "type": "object",
+      "required": ["field", "code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "field": { "type": "string" },
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "epvpResponse": {
+      "type": "object",
+      "required": ["protocol_version", "tool", "valid"],
+      "additionalProperties": false,
+      "properties": {
+        "protocol_version": { "const": "1.0" },
+        "tool": { "type": "string" },
+        "valid": { "type": "boolean" },
+        "errors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/epvpValidationError" }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}
