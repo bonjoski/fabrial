@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/policy"
 )
 
@@ -318,7 +319,8 @@ func TestExecute_Tier2_SucceedsWhenDaemonOnline(t *testing.T) {
 }
 
 func TestRoute_SoulcasterBuildWrapping(t *testing.T) {
-	// Create mock soulcaster binary in temporary directory and prepend to PATH
+	// Create mock soulcaster binary in temporary directory and inject deterministic lookup
+	// (DefaultLookup enforces trusted system/Homebrew prefixes, so tests use pillars.SetDefaultLookup).
 	tmpDir := t.TempDir()
 	mockSoulcaster := filepath.Join(tmpDir, "soulcaster")
 	if runtime.GOOS == "windows" {
@@ -327,11 +329,19 @@ func TestRoute_SoulcasterBuildWrapping(t *testing.T) {
 	if err := os.WriteFile(mockSoulcaster, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatalf("failed to create mock soulcaster: %v", err)
 	}
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mockLookup := pillars.StaticLookup(map[string]string{"soulcaster": mockSoulcaster})
+	restoreLookup := pillars.SetDefaultLookup(mockLookup)
+	defer restoreLookup()
+
+	testResolver := &pillars.Resolver{
+		Lookup:            mockLookup,
+		DisableTrustStore: true,
+	}
 
 	opts := &ExecutionOptions{
-		Quiet:  true,
-		DryRun: true,
+		Quiet:          true,
+		DryRun:         true,
+		PillarResolver: testResolver,
 	}
 
 	// Build command should wrap with soulcaster if soulcaster binary is present
@@ -347,9 +357,10 @@ func TestRoute_SoulcasterBuildWrapping(t *testing.T) {
 
 	// If --no-attestation is passed, should NOT wrap
 	optsNoAttest := &ExecutionOptions{
-		Quiet:         true,
-		DryRun:        true,
-		NoAttestation: true,
+		Quiet:          true,
+		DryRun:         true,
+		NoAttestation:  true,
+		PillarResolver: testResolver,
 	}
 	decNoAttest, err := Route(optsNoAttest, []string{"go", "build", "."})
 	if err != nil {
