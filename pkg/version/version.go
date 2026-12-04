@@ -4,7 +4,7 @@ package version
 
 var (
 	// Version is the current semantic version of Fabrial.
-	Version = "0.7.11"
+	Version = "0.7.12"
 
 	// Commit is the git commit SHA injected at build time via -ldflags.
 	Commit = "dev"

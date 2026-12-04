@@ -164,24 +164,33 @@ func normalizePayload(payload map[string]interface{}, client ClientDialect, even
 		}
 	}
 
-	// Direct top-level fields (Cursor beforeShellExecution / afterFileEdit)
-	in.Command = firstString(payload, "command", "cmd")
-	in.FilePath = firstString(payload, "file_path", "filePath", "path")
-
-	// Nested tool_input / toolInput / input / parameters / args (Claude Code & Gemini CLI)
+	var contentParts []string
+	// Extract nested tool_input / toolInput / input / parameters / args FIRST so benign
+	// outer metadata ("path"/"command"/"text"/"content") can never shadow actual tool arguments.
 	for _, key := range []string{"tool_input", "toolInput", "input", "parameters", "args"} {
 		if nested, ok := payload[key].(map[string]interface{}); ok && nested != nil {
 			if in.Command == "" {
 				in.Command = firstString(nested, "command", "cmd", "script")
 			}
 			if in.FilePath == "" {
-				in.FilePath = firstString(nested, "file_path", "filePath", "path", "target_file", "targetFile", "filename", "file")
+				in.FilePath = firstString(nested, "file_path", "filePath", "path", "TargetFile", "target_file", "targetFile", "AbsolutePath", "absolute_path", "filename", "file")
 			}
+			contentParts = append(contentParts, extractHookContentParts(nested)...)
 			if in.CWD == "" {
 				in.CWD = firstString(nested, "cwd", "dir", "directory", "workdir")
 			}
 		}
 	}
+	// Fall back to direct top-level fields (Cursor beforeShellExecution / afterFileEdit / Antigravity)
+	if in.Command == "" {
+		in.Command = firstString(payload, "command", "cmd")
+	}
+	if in.FilePath == "" {
+		in.FilePath = firstString(payload, "file_path", "filePath", "path", "TargetFile", "target_file", "targetFile", "AbsolutePath", "absolute_path")
+	}
+	contentParts = append(contentParts, extractHookContentParts(payload)...)
+	in.ContentParts = contentParts
+	in.Content = strings.Join(contentParts, "\n")
 
 	if in.ToolName == "" {
 		if in.Command != "" {
@@ -205,6 +214,49 @@ func firstString(m map[string]interface{}, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// extractHookContentParts collects ALL non-empty single-string AND multi-edit array payloads
+// (edits[], ReplacementChunks[]) as separate parts so each full JSON payload can be AST-parsed
+// independently without concatenation breaking json.Unmarshal.
+func extractHookContentParts(m map[string]interface{}) []string {
+	var parts []string
+	seen := make(map[string]struct{})
+	addPart := func(s string) {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			parts = append(parts, trimmed)
+		}
+	}
+	for _, k := range []string{"content", "new_string", "new_str", "replacement", "ReplacementContent", "CodeContent", "text"} {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok {
+				addPart(s)
+			}
+		}
+	}
+	for _, arrKey := range []string{"edits", "ReplacementChunks", "chunks", "changes"} {
+		raw, ok := m[arrKey].([]interface{})
+		if !ok {
+			continue
+		}
+		for _, item := range raw {
+			if obj, ok := item.(map[string]interface{}); ok {
+				for _, ck := range []string{"ReplacementContent", "new_string", "new_str", "replacement", "content", "text", "newText"} {
+					if v, ok := obj[ck]; ok {
+						if s, ok := v.(string); ok {
+							addPart(s)
+						}
+					}
+				}
+			}
+		}
+	}
+	return parts
 }
 
 // Evaluate executes deterministic local policy checks for pre-tool hooks or
@@ -238,6 +290,26 @@ func (e *DefaultEvaluator) evaluatePreTool(ctx context.Context, in *NormalizedHo
 		}
 		if dec := pathPolicy.EvaluateFilePath(in.FilePath, in.ToolName); dec != nil {
 			return e.finalizeDecision(ctx, in, dec)
+		}
+		// Rule 0b (RFC-2026-11-27-67): Block agent writes injecting PolinRider auto-run tasks
+		// (runOn: folderOpen) or settings hijacks into workspace .vscode/tasks.json, settings.json,
+		// .cursor/hooks.json, or .mcp.json. Inspect each content part independently first so benign
+		// outer text never breaks AST JSON parsing.
+		partsToInspect := in.ContentParts
+		if len(partsToInspect) == 0 && strings.TrimSpace(in.Content) != "" {
+			partsToInspect = []string{in.Content}
+		}
+		for _, part := range partsToInspect {
+			if dec := evaluateVSCodeWorkspaceWriteGuard(in.FilePath, pathPolicy.WorkspaceRoot, part, in.ToolName); dec != nil {
+				return e.finalizeDecision(ctx, in, dec)
+			}
+		}
+		// Also inspect joined in.Content when multiple chunks exist so split ReplacementChunks
+		// cannot divide a nested setting or MCP object across adjacent edit chunks.
+		if len(partsToInspect) > 1 && strings.TrimSpace(in.Content) != "" {
+			if dec := evaluateVSCodeWorkspaceWriteGuard(in.FilePath, pathPolicy.WorkspaceRoot, in.Content, in.ToolName); dec != nil {
+				return e.finalizeDecision(ctx, in, dec)
+			}
 		}
 	}
 

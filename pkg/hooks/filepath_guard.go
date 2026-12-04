@@ -30,6 +30,9 @@ var sensitiveHomeDirs = []string{
 	".claude",
 	".codex",
 	".cursor",
+	".vscode",
+	".gemini",
+	".antigravity",
 	".gemini/antigravity",
 	".config/gh",
 	".config/gcloud",
@@ -39,6 +42,8 @@ var sensitiveHomeDirs = []string{
 	".config/anthropic",
 	".config/openai",
 	".config/gemini",
+	".config/cursor",
+	".config/code",
 	"library/keychains",
 	"library/cookies",
 	"library/safari",
@@ -48,8 +53,12 @@ var sensitiveHomeDirs = []string{
 	"library/application support/arc",
 	"library/application support/firefox",
 	"library/application support/claude",
-	"library/application support/cursor/user",
-	"library/application support/code/user",
+	"library/application support/cursor",
+	"library/application support/code",
+	"library/application support/antigravity",
+	"appdata/roaming/cursor",
+	"appdata/roaming/code",
+	"appdata/roaming/antigravity",
 }
 
 // sensitiveHomeFiles are sensitive dotfiles directly inside $HOME (or nested config files)
@@ -127,24 +136,10 @@ func (p *SensitivePathPolicy) EvaluateFilePath(rawPath, toolName string) *Decisi
 		absCandidate = filepath.Clean(expanded)
 	}
 
-	// Collect both lexical and symlink-resolved candidate paths so workspace-internal
-	// symlinks pointing to ~/.ssh, ~/.locksmith, or ~/.zshrc cannot evade detection.
-	candidates := []string{absCandidate}
-	if resolved := resolveSymlinksAncestorAware(absCandidate); resolved != "" && resolved != absCandidate {
-		candidates = append(candidates, resolved)
-	}
-	// If the path itself is a dangling symlink, also inspect its raw link target.
-	if target, err := os.Readlink(absCandidate); err == nil && strings.TrimSpace(target) != "" {
-		tNorm, _ := normalizeNFKCAndStripInvisible(strings.TrimSpace(target))
-		tExpanded := expandUserHomePrefix(tNorm, userHome)
-		if !filepath.IsAbs(tExpanded) {
-			tExpanded = filepath.Join(filepath.Dir(absCandidate), tExpanded)
-		}
-		tClean := filepath.Clean(tExpanded)
-		candidates = append(candidates, tClean)
-		if tRes := resolveSymlinksAncestorAware(tClean); tRes != "" && tRes != tClean {
-			candidates = append(candidates, tRes)
-		}
+	// Collect both lexical and symlink-resolved candidate paths (up to 40 hops; fail closed if exceeded).
+	candidates, exceeded := collectSymlinkChainCandidates(absCandidate, userHome, 40)
+	if exceeded {
+		return sensitivePathDenyDecision(toolName, "symlink chain depth exceeded (fail-closed)")
 	}
 
 	for _, cand := range candidates {

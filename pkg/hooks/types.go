@@ -61,8 +61,10 @@ type NormalizedHookInput struct {
 	Event     HookEvent     `json:"event"`
 	ToolName  string        `json:"tool_name"`
 	Command   string        `json:"command,omitempty"`
-	FilePath  string        `json:"file_path,omitempty"`
-	SessionID string        `json:"session_id,omitempty"`
+	FilePath     string        `json:"file_path,omitempty"`
+	Content      string        `json:"content,omitempty"`
+	ContentParts []string      `json:"content_parts,omitempty"`
+	SessionID    string        `json:"session_id,omitempty"`
 	CWD       string        `json:"cwd,omitempty"`
 }
 
