@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/bonjoski/airlock v0.12.3
 	github.com/charmbracelet/bubbletea v1.3.10
-	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/klauspost/compress v1.20.5
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
