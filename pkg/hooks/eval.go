@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/policy"
 	"github.com/bonjoski/fabrial/pkg/receipt"
 	"github.com/bonjoski/fabrial/pkg/router"
@@ -46,6 +47,8 @@ type DefaultEvaluator struct {
 	ArgusDialTimeout     time.Duration
 	CoppermindTimeout    time.Duration
 	ReceiptSigner        receipt.Signer
+	PushGateResolver     *pillars.Resolver
+	PushGatePolicy       *policy.Policy
 	Now                  func() time.Time
 
 	appendMu sync.Mutex
@@ -362,6 +365,11 @@ func (e *DefaultEvaluator) evaluatePreTool(ctx context.Context, in *NormalizedHo
 
 	// Rule 3: Unvetted risky package installs, curl|sh pipes, & slopsquatting
 	if dec := e.detectRiskyPackageInstall(ctx, normCmd, segments, unwrapped); dec != nil {
+		return e.finalizeDecision(ctx, in, dec)
+	}
+
+	// Rule 4 (RFC-2026-11-27-68): Pre-push OCI/Docker context & git secret gate
+	if dec := e.evaluatePrePushSecretGate(ctx, in, normCmd, segments, unwrapped); dec != nil {
 		return e.finalizeDecision(ctx, in, dec)
 	}
 
@@ -1046,20 +1054,64 @@ func stripWrapperFlags(args []string) []string {
 		if a == "--" {
 			return args[1:]
 		}
-		if a == "-u" || a == "-g" || a == "-a" {
-			if len(args) >= 2 {
-				args = args[2:]
+		if strings.HasPrefix(a, "--") {
+			if strings.Contains(a, "=") {
+				args = args[1:]
 				continue
 			}
-			return nil
+			if wrapperLongFlagTakesValue(a) {
+				if len(args) >= 2 {
+					args = args[2:]
+					continue
+				}
+				return nil
+			}
+			args = args[1:]
+			continue
 		}
-		if strings.HasPrefix(a, "-") {
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			// POSIX getopt left-to-right short-flag walk:
+			//   - `-uroot`: 'u' takes a value and has trailing chars -> attached value, consume args[1:] only.
+			//   - `-nu root`: 'n' is boolean, 'u' is last char -> next argv is value, consume args[2:].
+			takesNext := false
+			for j := 1; j < len(a); j++ {
+				if wrapperShortFlagTakesValue(a[j]) {
+					if j == len(a)-1 {
+						takesNext = true
+					}
+					break
+				}
+			}
+			if takesNext {
+				if len(args) >= 2 {
+					args = args[2:]
+					continue
+				}
+				return nil
+			}
 			args = args[1:]
 			continue
 		}
 		break
 	}
 	return args
+}
+
+func wrapperShortFlagTakesValue(b byte) bool {
+	switch b {
+	case 'u', 'g', 'a', 'C', 'p', 'h', 'T', 'U', 'r', 't', 'D', 'R':
+		return true
+	}
+	return false
+}
+
+func wrapperLongFlagTakesValue(flag string) bool {
+	switch flag {
+	case "--user", "--group", "--chdir", "--chroot", "--close-from", "--prompt",
+		"--host", "--command-timeout", "--other-user", "--role", "--type", "--login-class":
+		return true
+	}
+	return false
 }
 
 func splitShellSegments(script string) [][]string {

@@ -57,6 +57,9 @@ func RenderClientResponse(w io.Writer, client ClientDialect, event HookEvent, de
 	if !dec.Allow && remediation != "" {
 		reason = fmt.Sprintf("%s Fix: %s", summary, remediation)
 	}
+	if !dec.Allow && dec.ExitCode > 0 {
+		reason = fmt.Sprintf("%s [exit_code=%d]", reason, dec.ExitCode)
+	}
 	if !dec.Allow && dec.ReceiptID != "" {
 		reason = fmt.Sprintf("%s [receipt=%s]", reason, sanitizeSingleLineText(dec.ReceiptID))
 	}
@@ -108,6 +111,9 @@ func RenderClientResponse(w io.Writer, client ClientDialect, event HookEvent, de
 		return 1, fmt.Errorf("write %s hook response: %w", client, err)
 	}
 
+	// Keep IDE hook exit codes strictly protocol-compliant (0 with dialect "deny" JSON,
+	// or 2 for HardBlock). Non-standard exit codes (20/126) are treated as non-blocking
+	// hook errors by Claude Code and Gemini CLI, causing fail-open execution.
 	if !dec.Allow && dec.HardBlock {
 		return 2, nil
 	}

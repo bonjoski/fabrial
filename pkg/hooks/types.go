@@ -77,6 +77,7 @@ type Decision struct {
 	Why            string `json:"why,omitempty"`
 	ReceiptID      string `json:"receipt_id,omitempty"`
 	HardBlock      bool   `json:"hard_block,omitempty"`
+	ExitCode       int    `json:"exit_code,omitempty"`
 }
 
 // Evaluator executes sub-5ms local security checks without spawning shell wrappers.

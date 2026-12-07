@@ -49,14 +49,34 @@ func runTrust(args []string, storePath string, lookup pillars.LookupFunc, stdout
 	}
 
 	switch strings.ToLower(filtered[0]) {
-	case "pillar", "pin", "add":
-		if len(filtered) < 2 {
-			fmt.Fprintln(stderr, "Usage: fabrial trust pillar <name> [--json]")
+	case "pillar", "pin", "add", "external":
+		isExternal := strings.ToLower(filtered[0]) == "external"
+		targetArgs := filtered[1:]
+		var cleanTarget string
+		for _, a := range targetArgs {
+			if a == "--external" {
+				isExternal = true
+				continue
+			}
+			if cleanTarget == "" {
+				cleanTarget = a
+			}
+		}
+		if cleanTarget == "" {
+			fmt.Fprintln(stderr, "Usage: fabrial trust pillar <name> [--json] | fabrial trust external <name> [--json]")
 			return 1
 		}
-		res, err := pillars.TrustPillar(filtered[1], storePath, lookup)
+		var (
+			res *pillars.TrustPillarResult
+			err error
+		)
+		if isExternal {
+			res, err = pillars.TrustExternalTool(cleanTarget, storePath, lookup)
+		} else {
+			res, err = pillars.TrustPillar(cleanTarget, storePath, lookup)
+		}
 		if err != nil {
-			fmt.Fprintf(stderr, "fabrial trust pillar: %v\n", err)
+			fmt.Fprintf(stderr, "fabrial trust %s: %v\n", strings.ToLower(filtered[0]), err)
 			return 1
 		}
 		if asJSON {
@@ -89,7 +109,7 @@ func runTrust(args []string, storePath string, lookup pillars.LookupFunc, stdout
 		return 0
 
 	default:
-		fmt.Fprintln(stderr, "Usage: fabrial trust [pillar <name> | list | remove <name>] [--json]")
+		fmt.Fprintln(stderr, "Usage: fabrial trust [pillar <name> | external <name> | list | remove <name>] [--json]")
 		return 1
 	}
 }

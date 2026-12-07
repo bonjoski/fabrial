@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bonjoski/fabrial/pkg/policy"
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
 
@@ -269,6 +270,99 @@ func TrustPillar(name, storePath string, lookup LookupFunc) (*TrustPillarResult,
 		SHA256:     digest,
 		StorePath:  storePath,
 	}, nil
+}
+
+// TrustExternalTool verifies Layer 2 filesystem/UID/symlink hygiene for an external
+// (non-built-in) CLI tool such as a custom push_gate.scanner, computes its SHA-256 digest,
+// and persists the pin into the user-owned local trust store.
+func TrustExternalTool(name, storePath string, lookup LookupFunc) (*TrustPillarResult, error) {
+	cleanName := strings.ToLower(strings.TrimSpace(name))
+	if err := policy.ValidateToolName(cleanName); err != nil {
+		return nil, fmt.Errorf("invalid external tool name %q: %w", name, err)
+	}
+	if lookup == nil {
+		lookup = DefaultLookup
+	}
+	binPath, err := lookup(cleanName)
+	if err != nil || binPath == "" {
+		return nil, fmt.Errorf("verified external tool binary %q not found: %w", cleanName, err)
+	}
+	resolved, modPath, ok := verifyExecutableWithProvenance(binPath, cleanName)
+	if !ok {
+		return nil, fmt.Errorf("binary %q failed filesystem/ownership hygiene verification", binPath)
+	}
+	digest, err := ComputeFileSHA256(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if storePath == "" {
+		storePath = DefaultTrustStorePath()
+	}
+	ts, err := LoadTrustStore(storePath)
+	if err != nil {
+		return nil, err
+	}
+	ts.Digests[cleanName] = digest
+	if err := SaveTrustStore(storePath, ts); err != nil {
+		return nil, err
+	}
+	return &TrustPillarResult{
+		Name:       cleanName,
+		BinaryPath: resolved,
+		ModulePath: modPath,
+		SHA256:     digest,
+		StorePath:  storePath,
+	}, nil
+}
+
+// VerifyUserTrustStorePin enforces that an external (non-built-in) tool is explicitly
+// pinned in the user-owned local trust store (not merely in an untrusted repository's
+// fabrial.yaml) and that binaryPath's SHA-256 matches the user pin.
+func VerifyUserTrustStorePin(name, binaryPath, storePath string) (string, error) {
+	cleanName := strings.ToLower(strings.TrimSpace(name))
+	if storePath == "" {
+		return "", NewUnpinnedExternalToolError(cleanName, binaryPath)
+	}
+	ts, err := LoadTrustStore(storePath)
+	if err != nil {
+		return "", newExternalDigestMismatchError(cleanName, binaryPath, err.Error())
+	}
+	expectedHex, ok := ts.Digests[cleanName]
+	if !ok || strings.TrimSpace(expectedHex) == "" {
+		return "", NewUnpinnedExternalToolError(cleanName, binaryPath)
+	}
+	expectedNorm, err := NormalizeSHA256(expectedHex)
+	if err != nil {
+		return "", newExternalDigestMismatchError(cleanName, binaryPath, fmt.Sprintf("invalid user trust store digest: %v", err))
+	}
+	actual, err := ComputeFileSHA256(binaryPath)
+	if err != nil {
+		return "", newExternalDigestMismatchError(cleanName, binaryPath, fmt.Sprintf("hash error: %v", err))
+	}
+	if subtle.ConstantTimeCompare([]byte(actual), []byte(expectedNorm)) != 1 {
+		return actual, newExternalDigestMismatchError(cleanName, binaryPath,
+			fmt.Sprintf("SHA-256 mismatch against user trust store (got %s..., expected %s...)", actual[:16], expectedNorm[:16]))
+	}
+	return actual, nil
+}
+
+func newExternalDigestMismatchError(name, binaryPath, detail string) *ux.FixForwardError {
+	ffe := NewDigestMismatchError(Pillar(name), binaryPath, detail)
+	ffe.RemediationCmd = fmt.Sprintf("fabrial trust external %s", name)
+	return ffe
+}
+
+// NewUnpinnedExternalToolError returns a fail-closed exit-126 FixForwardError
+// when an external (non-built-in) tool has no SHA-256 pin in the user trust store.
+func NewUnpinnedExternalToolError(name, binaryPath string) *ux.FixForwardError {
+	return &ux.FixForwardError{
+		Tool:           "fabrial",
+		Code:           "FABRIAL_EXTERNAL_TOOL_UNPINNED",
+		Summary:        fmt.Sprintf("External tool %q (%s) is not pinned in your local user trust store", name, binaryPath),
+		RemediationCmd: fmt.Sprintf("fabrial trust external %s", name),
+		WhyOneLiner:    "Non-built-in external scanners require an explicit SHA-256 pin in ~/.fabrial/trusted-pillars.json before execution.",
+		ExitCode:       ExitCodeRequiredMissing,
+	}
 }
 
 // RemoveTrustedPillar removes name's SHA-256 pin from storePath.

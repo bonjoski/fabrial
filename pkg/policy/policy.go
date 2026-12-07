@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -158,6 +159,36 @@ type SupplyChainConfig struct {
 	RetainCopyrightNotices bool   `yaml:"retain_copyright_notices,omitempty" json:"retain_copyright_notices,omitempty"`
 }
 
+// PushGateConfig configures optional external pre-push OCI/Docker context secret
+// scanner delegation in fabrial.yaml (verified via pkg/pillars 3-layer provenance).
+type PushGateConfig struct {
+	Scanner  string `yaml:"scanner,omitempty" json:"scanner,omitempty"`
+	Required bool   `yaml:"required,omitempty" json:"required,omitempty"`
+	Timeout  string `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+}
+
+// Validate checks PushGateConfig fields fail-closed.
+func (c *PushGateConfig) Validate() error {
+	if c == nil {
+		return nil
+	}
+	scanner := strings.ToLower(strings.TrimSpace(c.Scanner))
+	if scanner != "" {
+		if err := ValidateToolName(scanner); err != nil {
+			return fmt.Errorf("invalid push_gate.scanner %q: %w", c.Scanner, err)
+		}
+	} else if c.Required {
+		return fmt.Errorf("push_gate.required=true requires a non-empty push_gate.scanner binary name")
+	}
+	if strings.TrimSpace(c.Timeout) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(c.Timeout))
+		if err != nil || d <= 0 || d > 60*time.Second {
+			return fmt.Errorf("invalid push_gate.timeout %q (must be >0s and <=60s)", c.Timeout)
+		}
+	}
+	return nil
+}
+
 // Policy defines the standardized schema for fabrial.yaml (v1 and v2).
 // In v2, downstream tool policies live under `policies:` as opaque raw JSON blocks
 // validated out-of-band via EPVP v1 rather than typed Go structs in Fabrial.
@@ -167,6 +198,7 @@ type Policy struct {
 	DefaultTier         Tier                       `yaml:"default_tier,omitempty" json:"default_tier,omitempty"`
 	StrictPillarPinning bool                       `yaml:"strict_pillar_pinning,omitempty" json:"strict_pillar_pinning,omitempty"`
 	PillarDigests       map[string]string          `yaml:"pillar_digests,omitempty" json:"pillar_digests,omitempty"`
+	PushGate            *PushGateConfig            `yaml:"push_gate,omitempty" json:"push_gate,omitempty"`
 	Tier1               TierDefinition             `yaml:"tier1,omitempty" json:"tier1,omitempty"`
 	Tier2               TierDefinition             `yaml:"tier2,omitempty" json:"tier2,omitempty"`
 	Routing             *RoutingConfig             `yaml:"routing,omitempty" json:"routing,omitempty"`
@@ -723,6 +755,9 @@ func LoadFromFile(filePath string) (*Policy, error) {
 	}
 	if err := p.NormalizePolicies(); err != nil {
 		return nil, fmt.Errorf("invalid policies section in %s: %w", filePath, err)
+	}
+	if err := p.PushGate.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid push_gate section in %s: %w", filePath, err)
 	}
 
 	return &p, nil
