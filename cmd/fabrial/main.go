@@ -1596,10 +1596,8 @@ func handleRegister(args []string) {
 			opts.UseLocksmith = true
 		case "--no-locksmith":
 			opts.UseLocksmith = false
-		case "--insecure-tls":
-			opts.Insecure = true
-		case "--insecure":
-			fmt.Fprintf(os.Stderr, "Error: --insecure is disallowed; pass --insecure-tls to explicitly bypass TLS verification\n")
+		case "--insecure", "--insecure-tls":
+			fmt.Fprintf(os.Stderr, "Error: TLS certificate verification cannot be disabled; set FABRIAL_CA_CERT=<ca.pem> for local CAs\n")
 			os.Exit(1)
 		}
 	}
@@ -1678,10 +1676,8 @@ func handleAuthLogin(args []string) {
 			opts.UseLocksmith = true
 		case "--no-locksmith":
 			opts.UseLocksmith = false
-		case "--insecure-tls":
-			opts.Insecure = true
-		case "--insecure":
-			fmt.Fprintf(os.Stderr, "Error: --insecure is disallowed; pass --insecure-tls to explicitly bypass TLS verification\n")
+		case "--insecure", "--insecure-tls":
+			fmt.Fprintf(os.Stderr, "Error: TLS certificate verification cannot be disabled; set FABRIAL_CA_CERT=<ca.pem> for local CAs\n")
 			os.Exit(1)
 		}
 	}
@@ -1817,10 +1813,8 @@ func runPolicy(args []string, projectDir string, stdout, stderr io.Writer) int {
 	insecure := false
 	for _, arg := range args {
 		switch arg {
-		case "--insecure-tls":
-			insecure = true
-		case "--insecure":
-			fmt.Fprintf(stderr, "Error: --insecure is disallowed; pass --insecure-tls to explicitly bypass TLS verification\n")
+		case "--insecure", "--insecure-tls":
+			fmt.Fprintf(stderr, "Error: TLS certificate verification cannot be disabled; set FABRIAL_CA_CERT=<ca.pem> for local CAs\n")
 			return 1
 		}
 	}

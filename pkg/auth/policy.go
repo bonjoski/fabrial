@@ -4,7 +4,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -521,10 +520,7 @@ func hasSignedRuleToolchain(t ToolchainPolicies) bool {
 // and anti-rollback monotonicity before persisting to disk.
 func PullAndVerifyPolicy(serverURL, token, tenantID string, insecure bool) (*PolicyBundle, *ToolchainPolicies, error) {
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: insecure,
-			MinVersion:         tls.VersionTLS13,
-		},
+		TLSClientConfig: NewTLSConfig(insecure),
 	}
 	httpClient := &http.Client{
 		Transport: tr,

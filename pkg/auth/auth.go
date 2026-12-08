@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -28,18 +32,77 @@ type LoginOptions struct {
 	Insecure     bool
 }
 
-// NewTLSConfig returns the TLS client configuration for Fabrial control plane connections.
-// When insecure is false (the default), strict X.509 verification and TLS 1.3 minimum are enforced.
-func NewTLSConfig(insecure bool) *tls.Config {
-	if insecure {
-		return &tls.Config{
-			InsecureSkipVerify: true,
-		}
-	}
-	return &tls.Config{
-		MinVersion:         tls.VersionTLS13,
+const maxCACertFileBytes int64 = 1 << 20 // 1 MiB
+
+// NewTLSConfig returns the CNSA 2.0 TLS client configuration for Fabrial control plane connections.
+// Strict X.509 verification, TLS 1.3 minimum, and SecP384r1MLKEM1024 key exchange are unconditionally enforced.
+// For local development CAs, supply FABRIAL_CA_CERT pointing to a regular PEM file (symlinks refused; fails closed on error).
+func NewTLSConfig(_ bool) *tls.Config {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.SecP384r1MLKEM1024,
+		},
 		InsecureSkipVerify: false,
 	}
+	if caPath := strings.TrimSpace(os.Getenv("FABRIAL_CA_CERT")); caPath != "" {
+		pemBytes, err := readBoundedCertFile(caPath)
+		if err != nil {
+			// Fail closed: explicit FABRIAL_CA_CERT was requested but unreadable/symlinked/oversized.
+			cfg.RootCAs = x509.NewCertPool()
+			return cfg
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			// Fail closed on invalid PEM bundle.
+			cfg.RootCAs = x509.NewCertPool()
+			return cfg
+		}
+		cfg.RootCAs = pool
+	}
+	return cfg
+}
+
+func readBoundedCertFile(certPath string) ([]byte, error) {
+	absPath, err := filepath.Abs(certPath)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(absPath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular or symlinked CA cert %q", certPath)
+	}
+	if fi.Size() > maxCACertFileBytes {
+		return nil, fmt.Errorf("CA cert %q exceeds %d byte cap", certPath, maxCACertFileBytes)
+	}
+	root, err := os.OpenRoot(filepath.Dir(absPath))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.Open(filepath.Base(absPath))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil || !fdInfo.Mode().IsRegular() || fdInfo.Size() > maxCACertFileBytes {
+		return nil, fmt.Errorf("CA cert %q failed post-open regular/size verification", certPath)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxCACertFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxCACertFileBytes {
+		return nil, fmt.Errorf("CA cert %q exceeded %d byte cap", certPath, maxCACertFileBytes)
+	}
+	return raw, nil
 }
 
 // Login authenticates Fabrial against the control plane,

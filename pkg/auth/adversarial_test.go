@@ -19,9 +19,17 @@ func TestAdversarial_FAB03_StrictTLSByDefault(t *testing.T) {
 		t.Fatalf("expected MinVersion TLS 1.3 (%x), got %x", tls.VersionTLS13, cfg.MinVersion)
 	}
 
+	if len(cfg.CurvePreferences) == 0 || cfg.CurvePreferences[0] != tls.SecP384r1MLKEM1024 {
+		t.Fatalf("expected CNSA 2.0 SecP384r1MLKEM1024 curve preference, got %v", cfg.CurvePreferences)
+	}
+
+	// Even when insecure=true is passed, NewTLSConfig must fail closed (never disable X.509 verification).
 	insecureCfg := NewTLSConfig(true)
-	if !insecureCfg.InsecureSkipVerify {
-		t.Fatal("expected NewTLSConfig(true) to enable InsecureSkipVerify for explicit --insecure-tls")
+	if insecureCfg.InsecureSkipVerify {
+		t.Fatal("FAIL-OPEN: NewTLSConfig(true) must not disable X.509 certificate verification")
+	}
+	if insecureCfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("expected MinVersion TLS 1.3 (%x), got %x", tls.VersionTLS13, insecureCfg.MinVersion)
 	}
 
 	// Spin up self-signed TLS server attempting to MITM /v1/auth/login
