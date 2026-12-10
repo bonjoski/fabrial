@@ -269,14 +269,14 @@ func TestTrustPillar_RoundTripAndStrictPinning(t *testing.T) {
 	if res.BinaryPath != alPath {
 		t.Fatalf("expected pinned BinaryPath=%s, got %s", alPath, res.BinaryPath)
 	}
-	if !IsValidSHA256Hex(res.SHA256) {
-		t.Fatalf("invalid SHA256 returned: %q", res.SHA256)
+	if !IsValidSHA512Hex(res.SHA512) {
+		t.Fatalf("invalid SHA512 returned: %q", res.SHA512)
 	}
 
 	r := &Resolver{Lookup: LookupInPATH(binDir), TrustStorePath: storePath}
 	resolved := r.Resolve(Airlock, Requirements{StrictPillarPinning: true})
-	if resolved.State != StateInstalled || resolved.SHA256 != res.SHA256 {
-		t.Fatalf("expected StateInstalled with matching SHA256, got %+v", resolved)
+	if resolved.State != StateInstalled || resolved.SHA512 != res.SHA512 {
+		t.Fatalf("expected StateInstalled with matching SHA512, got %+v", resolved)
 	}
 
 	removed, err := RemoveTrustedPillar("airlock", storePath)
@@ -314,5 +314,59 @@ func TestLoadRequirements_FromFabrialYAML(t *testing.T) {
 	}
 	if req2.PillarDigests["airlock"] != digest {
 		t.Fatalf("expected pillar_digests.airlock=%s, got %q", digest, req2.PillarDigests["airlock"])
+	}
+}
+
+func TestVerifyPinnedDigest_MixedSHA512AndSHA256AndDuplicateKeys(t *testing.T) {
+	ensureCompiledFixtures(t)
+	binDir := t.TempDir()
+	alPath := installFixtureCopy(t, genuineAirlockBin, binDir, "airlock")
+	storePath := filepath.Join(t.TempDir(), ".fabrial", "trusted-pillars.json")
+
+	// Pin SHA-512 in local trust store (v2)
+	res, err := TrustPillar("airlock", storePath, LookupInPATH(binDir))
+	if err != nil {
+		t.Fatalf("TrustPillar failed: %v", err)
+	}
+	sha256Dig, err := ComputeFileSHA256(alPath)
+	if err != nil {
+		t.Fatalf("ComputeFileSHA256 failed: %v", err)
+	}
+
+	// 1. Mixed fabrial.yaml (legacy SHA-256) + trust store (SHA-512) on untampered binary MUST succeed (AND-verify)
+	reqMixed := Requirements{
+		StrictPillarPinning: true,
+		PillarDigests:       map[string]string{"airlock": sha256Dig},
+	}
+	gotDig, err := VerifyPinnedDigest(Airlock, alPath, reqMixed, storePath)
+	if err != nil || gotDig != res.SHA512 {
+		t.Fatalf("expected mixed sha256+sha512 AND-verification to pass with SHA-512, got dig=%q err=%v", gotDig, err)
+	}
+
+	// 2. Mixed pins where legacy SHA-256 mismatches MUST fail closed
+	reqBadMixed := Requirements{
+		StrictPillarPinning: true,
+		PillarDigests:       map[string]string{"airlock": strings.Repeat("0", 64)},
+	}
+	if _, err := VerifyPinnedDigest(Airlock, alPath, reqBadMixed, storePath); err == nil {
+		t.Fatal("expected mismatched legacy SHA-256 in mixed pin pair to fail closed")
+	}
+
+	// 3. Duplicate case-variant keys in pillar_digests MUST fail closed deterministically
+	reqDup := Requirements{
+		StrictPillarPinning: true,
+		PillarDigests: map[string]string{
+			"airlock": res.SHA512,
+			"Airlock": sha256Dig,
+		},
+	}
+	if _, err := VerifyPinnedDigest(Airlock, alPath, reqDup, ""); err == nil {
+		t.Fatal("expected duplicate case-variant pillar_digests keys to fail closed")
+	}
+
+	// 4. FABRIAL_CNSA2_STRICT=1 rejects legacy SHA-256 pins fail-closed
+	t.Setenv("FABRIAL_CNSA2_STRICT", "1")
+	if _, err := VerifyPinnedDigest(Airlock, alPath, reqMixed, storePath); err == nil {
+		t.Fatal("expected legacy SHA-256 pin to be rejected under FABRIAL_CNSA2_STRICT=1")
 	}
 }

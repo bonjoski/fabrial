@@ -2,8 +2,7 @@ package auth_test
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,11 +23,11 @@ func TestAuth_LoginStatusLogout(t *testing.T) {
 	t.Setenv("FABRIAL_AUTH_TOKEN", "")
 
 	// 1. Setup mock control plane server
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("failed to generate key pair: %v", err)
 	}
-	_ = pub
+	_ = priv.PublicKey()
 
 	bundle := &auth.PolicyBundle{
 		TenantID:   "tenant-bonjo",

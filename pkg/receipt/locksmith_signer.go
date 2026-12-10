@@ -3,7 +3,7 @@ package receipt
 import (
 	"bufio"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -54,8 +54,8 @@ func ResolveLocksmithSocketPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("locksmith-uid-%d", os.Getuid()), "locksmith.sock")
 }
 
-// LocksmithUDSSigner signs BLPR-v1 DSSE PAE digests over the local Locksmith Unix
-// domain socket using the session's amortized Ed25519 leaf key (0 extra Touch ID prompts).
+// LocksmithUDSSigner signs BLPR DSSE PAE digests over the local Locksmith Unix
+// domain socket using the session's amortized ML-DSA-87 leaf key (0 extra Touch ID prompts).
 type LocksmithUDSSigner struct {
 	SocketPath string
 	SessionID  string
@@ -77,7 +77,7 @@ func NewLocksmithUDSSigner(sessionID string, socketPath string) (*LocksmithUDSSi
 	}, nil
 }
 
-// SignDSSE implements Signer by requesting a session Ed25519 signature over UDS.
+// SignDSSE implements Signer by requesting a session ML-DSA-87 signature over UDS.
 func (s *LocksmithUDSSigner) SignDSSE(pae []byte) (string, []byte, error) {
 	return s.SignDSSEContext(context.Background(), pae)
 }
@@ -119,15 +119,15 @@ func (s *LocksmithUDSSigner) SignDSSEContext(ctx context.Context, pae []byte) (s
 	if err != nil {
 		return "", nil, fmt.Errorf("decode locksmith sig_b64: %w", err)
 	}
-	if len(sigBytes) != ed25519.SignatureSize {
-		return "", nil, fmt.Errorf("locksmith returned invalid Ed25519 signature length %d", len(sigBytes))
+	if len(sigBytes) != MLDSA87SigSize {
+		return "", nil, fmt.Errorf("locksmith returned invalid DSSE signature length %d (CNSA 2.0 requires %d-byte ML-DSA-87)", len(sigBytes), MLDSA87SigSize)
 	}
 
 	return resp.KeyID, sigBytes, nil
 }
 
-// GetSessionPubKey queries Locksmith over UDS for the session's Ed25519 public key.
-func (s *LocksmithUDSSigner) GetSessionPubKey(ctx context.Context) (ed25519.PublicKey, string, error) {
+// GetSessionPubKey queries Locksmith over UDS for the session's ML-DSA-87 public key.
+func (s *LocksmithUDSSigner) GetSessionPubKey(ctx context.Context) (*mldsa.PublicKey, string, error) {
 	if s == nil {
 		return nil, "", errors.New("locksmith signer is nil")
 	}
@@ -162,11 +162,15 @@ func (s *LocksmithUDSSigner) GetSessionPubKey(ctx context.Context) (ed25519.Publ
 	if err != nil {
 		return nil, "", fmt.Errorf("decode locksmith pubkey_b64: %w", err)
 	}
-	if len(pubBytes) != ed25519.PublicKeySize {
-		return nil, "", fmt.Errorf("locksmith returned invalid Ed25519 public key length %d", len(pubBytes))
+	if len(pubBytes) != MLDSA87PubKeySize {
+		return nil, "", fmt.Errorf("locksmith returned invalid ML-DSA-87 public key length %d (want %d)", len(pubBytes), MLDSA87PubKeySize)
+	}
+	pubKey, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pubBytes)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse ML-DSA-87 public key: %w", err)
 	}
 
-	return ed25519.PublicKey(pubBytes), expectedKeyID, nil
+	return pubKey, expectedKeyID, nil
 }
 
 func (s *LocksmithUDSSigner) roundTrip(ctx context.Context, req locksmithRequest) (*locksmithResponse, error) {

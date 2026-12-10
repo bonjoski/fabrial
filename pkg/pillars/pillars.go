@@ -78,6 +78,7 @@ type Resolution struct {
 	State      DiscoveryState
 	BinaryPath string
 	ModulePath string
+	SHA512     string
 	SHA256     string
 	Required   bool
 	Err        error
@@ -273,25 +274,35 @@ func (r *Resolver) Resolve(p Pillar, req Requirements) Resolution {
 					Required: false,
 				}
 			}
-			return Resolution{
+			res := Resolution{
 				Pillar:     p,
 				State:      StateRequiredMissing,
 				BinaryPath: bin,
-				SHA256:     digest,
 				Required:   true,
 				Err:        pinErr,
 			}
+			if len(digest) == 128 {
+				res.SHA512 = digest
+			} else {
+				res.SHA256 = digest
+			}
+			return res
 		}
 
 		modPath, _ := VerifyGoBuildInfo(bin, string(p))
-		return Resolution{
+		res := Resolution{
 			Pillar:     p,
 			State:      StateInstalled,
 			BinaryPath: bin,
 			ModulePath: modPath,
-			SHA256:     digest,
 			Required:   required,
 		}
+		if len(digest) == 128 {
+			res.SHA512 = digest
+		} else {
+			res.SHA256 = digest
+		}
+		return res
 	}
 
 	if required {

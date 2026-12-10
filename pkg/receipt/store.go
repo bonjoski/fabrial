@@ -2,7 +2,7 @@ package receipt
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -353,10 +353,16 @@ func (s *Store) ReadSession(sessionID string) ([]StoredReceipt, error) {
 	return receipts, nil
 }
 
-// VerifySession reads and cryptographically verifies every BLPR-v1 receipt in
+// VerifySession reads and cryptographically verifies every BLPR receipt in
 // .fabrial/receipts/<sessionID>/ against pub, also ensuring each receipt's
 // attested session_id matches the directory sessionID.
-func (s *Store) VerifySession(sessionID string, pub ed25519.PublicKey) ([]VerifiedReceipt, error) {
+func (s *Store) VerifySession(sessionID string, pub *mldsa.PublicKey) ([]VerifiedReceipt, error) {
+	return s.VerifySessionWithStrict(sessionID, pub, false)
+}
+
+// VerifySessionWithStrict verifies every BLPR receipt in sessionID against pub,
+// enforcing strict CNSA 2.0 SHA-512 subject digests when strictCNSA2 is true.
+func (s *Store) VerifySessionWithStrict(sessionID string, pub *mldsa.PublicKey, strictCNSA2 bool) ([]VerifiedReceipt, error) {
 	stored, err := s.ReadSession(sessionID)
 	if err != nil {
 		return nil, err
@@ -364,7 +370,7 @@ func (s *Store) VerifySession(sessionID string, pub ed25519.PublicKey) ([]Verifi
 
 	verified := make([]VerifiedReceipt, 0, len(stored))
 	for _, item := range stored {
-		stmt, err := VerifyEnvelope(item.Envelope, pub)
+		stmt, err := VerifyEnvelopeWithStrict(item.Envelope, pub, strictCNSA2)
 		if err != nil {
 			return nil, fmt.Errorf("verify %s: %w", item.Filename, err)
 		}

@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -665,10 +665,12 @@ func (e *DefaultEvaluator) emitDenyReceiptIfActive(ctx context.Context, in *Norm
 	if strings.TrimSpace(digestInput) == "" {
 		digestInput = in.FilePath
 	}
-	cmdHash := sha256.Sum256([]byte(digestInput))
+	cmdHash512 := sha512.Sum512([]byte(digestInput))
+	// cbom:ignore-non-crypto reason="external in-toto/SLSA interop digest alongside sha512"
+	cmdHash256 := sha256.Sum256([]byte(digestInput))
 	headSHA := readGitHeadSHAFast(worktreeRoot)
 
-	// Select amortized non-interactive signer: explicit -> Locksmith UDS (<=50ms, 0 Touch ID) -> ephemeral session Ed25519 fallback.
+	// Select amortized non-interactive signer: explicit -> Locksmith UDS (<=50ms, 0 Touch ID) -> ephemeral session ML-DSA-87 fallback.
 	var signer receipt.Signer
 	signingMode := "custom"
 	if e.ReceiptSigner != nil {
@@ -706,7 +708,8 @@ func (e *DefaultEvaluator) emitDenyReceiptIfActive(ctx context.Context, in *Norm
 				{
 					Name: fmt.Sprintf("hook:%s:%s", in.Client, in.Event),
 					Digest: map[string]string{
-						"sha256": hex.EncodeToString(cmdHash[:]),
+						"sha512": hex.EncodeToString(cmdHash512[:]),
+						"sha256": hex.EncodeToString(cmdHash256[:]),
 					},
 				},
 			},
@@ -743,13 +746,13 @@ func (e *DefaultEvaluator) emitDenyReceiptIfActive(ctx context.Context, in *Norm
 		err = errors.New("no active uds signer")
 	}
 
-	// Graceful non-blocking ephemeral local Ed25519 fallback when Locksmith UDS is unavailable (0 Touch ID stalls).
+	// Graceful non-blocking ephemeral local ML-DSA-87 fallback when Locksmith UDS is unavailable (0 Touch ID stalls).
 	if err != nil && e.ReceiptSigner == nil {
-		_, priv, gErr := ed25519.GenerateKey(rand.Reader)
+		priv, gErr := mldsa.GenerateKey(mldsa.MLDSA87())
 		if gErr != nil {
 			return ""
 		}
-		localSigner, lErr := receipt.NewLocalEd25519Signer(sessionID, priv)
+		localSigner, lErr := receipt.NewLocalMLDSA87Signer(sessionID, priv)
 		if lErr != nil {
 			return ""
 		}

@@ -1,8 +1,8 @@
 package auth
 
 import (
-	"crypto/ed25519"
-	"crypto/sha256"
+	"crypto/mldsa"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -19,7 +19,7 @@ import (
 )
 
 var (
-	ErrSignatureVerificationFailed = errors.New("policy: ed25519 signature verification failed")
+	ErrSignatureVerificationFailed = errors.New("policy: ML-DSA-87 signature verification failed")
 	ErrSignatureInvalid            = errors.New("policy signature verification failed; bundle is tampered or untrusted")
 	ErrTenantMismatch              = errors.New("policy bundle tenant_id does not match requested tenant")
 	ErrPolicyRollback              = errors.New("policy bundle rollback detected: incoming version or timestamp is older than active policy")
@@ -208,9 +208,10 @@ func DefaultToolchainPolicies() ToolchainPolicies {
 			},
 			MaxCertTTLHours: 24,
 			AllowedKeyAlgorithms: []string{
+				"ML-DSA-87",
+				"ECDSA_P384",
 				"Ed25519",
 				"ECDSA_P256",
-				"ECDSA_P384",
 			},
 			SPIFFEAuthorityDomain: "bonjo.dev",
 			AllowedSPIFFEIDPatterns: []string{
@@ -351,6 +352,11 @@ func (p *PolicyBundle) EffectivePolicies() (map[string]json.RawMessage, error) {
 	return projected, nil
 }
 
+const (
+	mldsa87PubKeySize = 2592
+	mldsa87SigSize    = 4627
+)
+
 func canonicalDigest(bundle *PolicyBundle) ([]byte, error) {
 	clone := *bundle
 	clone.Signature = nil
@@ -362,34 +368,42 @@ func canonicalDigest(bundle *PolicyBundle) ([]byte, error) {
 		return nil, fmt.Errorf("failed to marshal policy bundle: %w", err)
 	}
 
-	hash := sha256.Sum256(data)
+	hash := sha512.Sum512(data)
 	return hash[:], nil
 }
 
-// Sign compiles the canonical digest and signs it with the tenant's Ed25519 private key.
-func (p *PolicyBundle) Sign(privateKey ed25519.PrivateKey) error {
-	if len(privateKey) != ed25519.PrivateKeySize {
+// Sign compiles the canonical SHA-512 digest and signs it with the tenant's ML-DSA-87 private key.
+func (p *PolicyBundle) Sign(privateKey *mldsa.PrivateKey) error {
+	if privateKey == nil || privateKey.PublicKey().Parameters() != mldsa.MLDSA87() {
 		return ErrMissingKey
 	}
 
 	p.CreatedAt = p.CreatedAt.UTC().Truncate(time.Second)
 	p.ValidUntil = p.ValidUntil.UTC().Truncate(time.Second)
 
-	pubKey := privateKey.Public().(ed25519.PublicKey)
-	p.SignerPublicKey = pubKey
+	p.SignerPublicKey = privateKey.PublicKey().Bytes()
 
 	digest, err := canonicalDigest(p)
 	if err != nil {
 		return err
 	}
 
-	p.Signature = ed25519.Sign(privateKey, digest)
+	sig, err := privateKey.Sign(nil, digest, nil)
+	if err != nil {
+		return fmt.Errorf("policy: ML-DSA-87 sign failed: %w", err)
+	}
+	p.Signature = sig
 	return nil
 }
 
-// Verify checks the cryptographic Ed25519 signature against the bundle contents.
+// Verify checks the cryptographic ML-DSA-87 signature against the bundle contents.
 func (p *PolicyBundle) Verify() (bool, error) {
-	if len(p.Signature) != ed25519.SignatureSize || len(p.SignerPublicKey) != ed25519.PublicKeySize {
+	if len(p.Signature) != mldsa87SigSize || len(p.SignerPublicKey) != mldsa87PubKeySize {
+		return false, ErrInvalidPolicyStructure
+	}
+
+	pubKey, err := mldsa.NewPublicKey(mldsa.MLDSA87(), p.SignerPublicKey)
+	if err != nil {
 		return false, ErrInvalidPolicyStructure
 	}
 
@@ -398,17 +412,16 @@ func (p *PolicyBundle) Verify() (bool, error) {
 		return false, err
 	}
 
-	valid := ed25519.Verify(p.SignerPublicKey, digest, p.Signature)
-	if !valid {
+	if err := mldsa.Verify(pubKey, digest, p.Signature, nil); err != nil {
 		return false, ErrSignatureVerificationFailed
 	}
 
 	return true, nil
 }
 
-// VerifyWithTrustedKeys verifies the Ed25519 signature of the bundle AND enforces that
+// VerifyWithTrustedKeys verifies the ML-DSA-87 signature of the bundle AND enforces that
 // SignerPublicKey matches one of trustedKeys (when at least one trusted key is supplied).
-func (p *PolicyBundle) VerifyWithTrustedKeys(trustedKeys ...ed25519.PublicKey) (bool, error) {
+func (p *PolicyBundle) VerifyWithTrustedKeys(trustedKeys ...*mldsa.PublicKey) (bool, error) {
 	valid, err := p.Verify()
 	if err != nil || !valid {
 		return false, err
@@ -419,7 +432,8 @@ func (p *PolicyBundle) VerifyWithTrustedKeys(trustedKeys ...ed25519.PublicKey) (
 	}
 
 	for _, trusted := range trustedKeys {
-		if len(trusted) == ed25519.PublicKeySize && subtle.ConstantTimeCompare(p.SignerPublicKey, trusted) == 1 {
+		if trusted != nil && trusted.Parameters() == mldsa.MLDSA87() &&
+			subtle.ConstantTimeCompare(p.SignerPublicKey, trusted.Bytes()) == 1 {
 			return true, nil
 		}
 	}
@@ -427,33 +441,39 @@ func (p *PolicyBundle) VerifyWithTrustedKeys(trustedKeys ...ed25519.PublicKey) (
 	return false, ErrUntrustedSigner
 }
 
-// ParseAuthorityPublicKeys parses comma-separated hex or base64 Ed25519 public keys.
-func ParseAuthorityPublicKeys(raw string) ([]ed25519.PublicKey, error) {
+// ParseAuthorityPublicKeys parses comma-separated hex or base64 ML-DSA-87 public keys.
+func ParseAuthorityPublicKeys(raw string) ([]*mldsa.PublicKey, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, nil
 	}
 
 	parts := strings.Split(trimmed, ",")
-	keys := make([]ed25519.PublicKey, 0, len(parts))
+	keys := make([]*mldsa.PublicKey, 0, len(parts))
 	for _, part := range parts {
 		token := strings.TrimSpace(part)
 		if token == "" {
 			continue
 		}
-		if decoded, err := hex.DecodeString(token); err == nil && len(decoded) == ed25519.PublicKeySize {
-			keys = append(keys, ed25519.PublicKey(decoded))
-			continue
+		if decoded, err := hex.DecodeString(token); err == nil && len(decoded) == mldsa87PubKeySize {
+			if pk, pkErr := mldsa.NewPublicKey(mldsa.MLDSA87(), decoded); pkErr == nil {
+				keys = append(keys, pk)
+				continue
+			}
 		}
-		if decoded, err := base64.StdEncoding.DecodeString(token); err == nil && len(decoded) == ed25519.PublicKeySize {
-			keys = append(keys, ed25519.PublicKey(decoded))
-			continue
+		if decoded, err := base64.StdEncoding.DecodeString(token); err == nil && len(decoded) == mldsa87PubKeySize {
+			if pk, pkErr := mldsa.NewPublicKey(mldsa.MLDSA87(), decoded); pkErr == nil {
+				keys = append(keys, pk)
+				continue
+			}
 		}
-		if decoded, err := base64.RawStdEncoding.DecodeString(token); err == nil && len(decoded) == ed25519.PublicKeySize {
-			keys = append(keys, ed25519.PublicKey(decoded))
-			continue
+		if decoded, err := base64.RawStdEncoding.DecodeString(token); err == nil && len(decoded) == mldsa87PubKeySize {
+			if pk, pkErr := mldsa.NewPublicKey(mldsa.MLDSA87(), decoded); pkErr == nil {
+				keys = append(keys, pk)
+				continue
+			}
 		}
-		return nil, fmt.Errorf("%w: malformed ed25519 authority public key", ErrMissingKey)
+		return nil, fmt.Errorf("%w: malformed ML-DSA-87 authority public key", ErrMissingKey)
 	}
 
 	if len(keys) == 0 {
@@ -486,7 +506,7 @@ func GetFabrialPolicyPath() string {
 	return filepath.Join(home, ".fabrial", "policy_cache.json")
 }
 
-func resolvePinnedAuthorityKeys(prevCache *PolicyCache) ([]ed25519.PublicKey, error) {
+func resolvePinnedAuthorityKeys(prevCache *PolicyCache) ([]*mldsa.PublicKey, error) {
 	if envPub := strings.TrimSpace(os.Getenv("FABRIAL_AUTHORITY_PUBKEY")); envPub != "" {
 		return ParseAuthorityPublicKeys(envPub)
 	}
@@ -496,11 +516,11 @@ func resolvePinnedAuthorityKeys(prevCache *PolicyCache) ([]ed25519.PublicKey, er
 	}
 
 	// TOFU authority key pinning across refreshes for the same tenant when a verified cache exists.
-	if prevCache != nil && prevCache.Bundle != nil && len(prevCache.Bundle.SignerPublicKey) == ed25519.PublicKeySize {
+	if prevCache != nil && prevCache.Bundle != nil && len(prevCache.Bundle.SignerPublicKey) == mldsa87PubKeySize {
 		if ok, err := prevCache.Bundle.Verify(); err == nil && ok {
-			pinned := make(ed25519.PublicKey, ed25519.PublicKeySize)
-			copy(pinned, prevCache.Bundle.SignerPublicKey)
-			return []ed25519.PublicKey{pinned}, nil
+			if pk, pkErr := mldsa.NewPublicKey(mldsa.MLDSA87(), prevCache.Bundle.SignerPublicKey); pkErr == nil {
+				return []*mldsa.PublicKey{pk}, nil
+			}
 		}
 	}
 
@@ -516,7 +536,7 @@ func hasSignedRuleToolchain(t ToolchainPolicies) bool {
 }
 
 // PullAndVerifyPolicy pulls the latest signed PolicyBundle and ToolchainPolicies from the Fabrial control plane.
-// It cryptographically verifies the Ed25519 signature, pinned authority key, TenantID binding, expiration,
+// It cryptographically verifies the ML-DSA-87 signature, pinned authority key, TenantID binding, expiration,
 // and anti-rollback monotonicity before persisting to disk.
 func PullAndVerifyPolicy(serverURL, token, tenantID string, insecure bool) (*PolicyBundle, *ToolchainPolicies, error) {
 	tr := &http.Transport{
@@ -587,9 +607,18 @@ func PullAndVerifyPolicy(serverURL, token, tenantID string, insecure bool) (*Pol
 		return nil, nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	}
 
-	// Anti-rollback check against previously verified cache for the same tenant
+	// Anti-rollback check against previously cached policy for the same tenant.
+	// Preserve the monotonic Version/CreatedAt floor even across Ed25519 -> ML-DSA-87 cache upgrades
+	// so upgrading authority keys cannot silently reset anti-rollback protection.
 	if prevCache != nil && prevCache.Bundle != nil && prevCache.Bundle.TenantID == bundle.TenantID {
+		prevTrusted := false
 		if ok, verifyErr := prevCache.Bundle.Verify(); verifyErr == nil && ok {
+			prevTrusted = true
+		} else if len(prevCache.Bundle.SignerPublicKey) == 32 && len(prevCache.Bundle.Signature) == 64 && prevCache.Bundle.Version > 0 {
+			// Legacy v0.7.x Ed25519 cached bundle: still preserve monotonic version/timestamp floor.
+			prevTrusted = true
+		}
+		if prevTrusted {
 			if bundle.Version < prevCache.Bundle.Version || bundle.CreatedAt.Before(prevCache.Bundle.CreatedAt) {
 				return nil, nil, fmt.Errorf("%w: incoming version=%d (created %s) < cached version=%d (created %s)",
 					ErrPolicyRollback,

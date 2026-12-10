@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -72,10 +73,10 @@ func runReceipt(args []string, stdout, stderr io.Writer) int {
 
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, _ = fmt.Fprintln(stdout, `Usage:
-  fabrial receipt verify [--session <id>] [--dir <path>] [--pubkey-b64 <b64>] [--pubkey <path>] [--socket <path>] [--json] [--why]
+  fabrial receipt verify [--session <id>] [--dir <path>] [--pubkey-b64 <b64>] [--pubkey <path>] [--socket <path>] [--cnsa2-strict] [--json] [--why]
   fabrial receipt status [--session <id>] [--dir <path>] [--json] [--why]
 
-Cryptographically verify or inspect local BLPR-v1 DSSE / in-toto Statement v1 receipts
+Cryptographically verify or inspect local BLPR DSSE / in-toto Statement v1 receipts
 stored under .fabrial/receipts/<session_id>/ (100% local workstation scope).`)
 		return 0
 	}
@@ -95,7 +96,7 @@ stored under .fabrial/receipts/<session_id>/ (100% local workstation scope).`)
 			Summary:        fmt.Sprintf("Unknown receipt subcommand %q", sub),
 			RemediationCmd: "fabrial receipt verify",
 			WhyOneLiner:    "Supported receipt subcommands are `verify` and `status`.",
-			DeepWhy:        "Use `fabrial receipt verify` to validate DSSE Ed25519 signatures or `fabrial receipt status` for a read-only summary.",
+			DeepWhy:        "Use `fabrial receipt verify` to validate DSSE ML-DSA-87 signatures or `fabrial receipt status` for a read-only summary.",
 			ExitCode:       1,
 		}
 		_ = ffe.Render(stderr, asJSON, showWhy)
@@ -114,6 +115,7 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 	pubKeyB64 := ""
 	pubKeyPath := ""
 	socketPath := ""
+	strictCNSA2 := os.Getenv("FABRIAL_CNSA2_STRICT") == "1"
 
 	for _, a := range args {
 		if a == "--json" {
@@ -130,6 +132,8 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 			asJSON = true
 		case "--why":
 			showWhy = true
+		case "--cnsa2-strict":
+			strictCNSA2 = true
 		case "--session":
 			if i+1 >= len(args) {
 				return emitReceiptError(stderr, asJSON, showWhy, 1, "FABRIAL_RECEIPT_MISSING_SESSION",
@@ -149,8 +153,8 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 		case "--pubkey-b64":
 			if i+1 >= len(args) {
 				return emitReceiptError(stderr, asJSON, showWhy, 1, "FABRIAL_RECEIPT_MISSING_PUBKEY",
-					"Flag --pubkey-b64 requires a base64-encoded Ed25519 public key", "fabrial receipt verify --pubkey-b64 <base64>",
-					"Provide the 32-byte Ed25519 session public key in base64 or let fabrial query Locksmith over UDS.", "")
+					"Flag --pubkey-b64 requires a base64-encoded ML-DSA-87 public key", "fabrial receipt verify --pubkey-b64 <base64>",
+					"Provide the 2592-byte ML-DSA-87 session public key in base64 or let fabrial query Locksmith over UDS.", "")
 			}
 			pubKeyB64 = strings.TrimSpace(args[i+1])
 			i++
@@ -158,7 +162,7 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 			if i+1 >= len(args) {
 				return emitReceiptError(stderr, asJSON, showWhy, 1, "FABRIAL_RECEIPT_MISSING_PUBKEY_PATH",
 					"Flag --pubkey requires a public key file path", "fabrial receipt verify --pubkey <path>",
-					"Provide a regular file containing a raw or base64-encoded 32-byte Ed25519 public key.", "")
+					"Provide a regular file containing a raw or base64-encoded 2592-byte ML-DSA-87 public key.", "")
 			}
 			pubKeyPath = strings.TrimSpace(args[i+1])
 			i++
@@ -171,14 +175,14 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 			socketPath = strings.TrimSpace(args[i+1])
 			i++
 		case "help", "-h", "--help":
-			_, _ = fmt.Fprintln(stdout, "Usage: fabrial receipt verify [--session <id>] [--dir <path>] [--pubkey-b64 <b64>] [--pubkey <path>] [--socket <path>] [--json] [--why]")
+			_, _ = fmt.Fprintln(stdout, "Usage: fabrial receipt verify [--session <id>] [--dir <path>] [--pubkey-b64 <b64>] [--pubkey <path>] [--socket <path>] [--cnsa2-strict] [--json] [--why]")
 			return 0
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return emitReceiptError(stderr, asJSON, showWhy, 1, "FABRIAL_RECEIPT_UNKNOWN_FLAG",
 					fmt.Sprintf("Unrecognized flag %q for fabrial receipt verify", arg),
 					"fabrial receipt verify --help",
-					"Supported flags: --session, --dir, --pubkey-b64, --pubkey, --socket, --json, --why.", "")
+					"Supported flags: --session, --dir, --pubkey-b64, --pubkey, --socket, --cnsa2-strict, --json, --why.", "")
 			}
 		}
 	}
@@ -191,16 +195,23 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 			"Run fabrial receipt verify inside an accessible local repository worktree.", "")
 	}
 
-	var explicitPub ed25519.PublicKey
+	var explicitPub *mldsa.PublicKey
 	if pubKeyB64 != "" {
 		decoded, decErr := base64.StdEncoding.DecodeString(pubKeyB64)
-		if decErr != nil || len(decoded) != ed25519.PublicKeySize {
+		if decErr != nil || len(decoded) != receipt.MLDSA87PubKeySize {
 			return emitReceiptError(stderr, asJSON, showWhy, receipt.ExitPolicyDeny, "FABRIAL_RECEIPT_INVALID_PUBKEY",
-				"Invalid --pubkey-b64 value (expected base64-encoded 32-byte Ed25519 public key)",
-				"fabrial receipt verify --pubkey-b64 <base64-ed25519-pubkey>",
-				"Verification fails closed when the Ed25519 public key cannot be decoded.", "")
+				"Invalid --pubkey-b64 value (expected base64-encoded 2592-byte ML-DSA-87 public key)",
+				"fabrial receipt verify --pubkey-b64 <base64-mldsa87-pubkey>",
+				"Verification fails closed when the ML-DSA-87 public key cannot be decoded.", "")
 		}
-		explicitPub = ed25519.PublicKey(decoded)
+		pk, pkErr := mldsa.NewPublicKey(mldsa.MLDSA87(), decoded)
+		if pkErr != nil {
+			return emitReceiptError(stderr, asJSON, showWhy, receipt.ExitPolicyDeny, "FABRIAL_RECEIPT_INVALID_PUBKEY",
+				"Invalid --pubkey-b64 ML-DSA-87 public key encoding",
+				"fabrial receipt verify --pubkey-b64 <base64-mldsa87-pubkey>",
+				"Verification fails closed when the ML-DSA-87 public key cannot be parsed.", pkErr.Error())
+		}
+		explicitPub = pk
 	} else if pubKeyPath != "" {
 		pub, pErr := readPublicKeyFile(pubKeyPath)
 		if pErr != nil {
@@ -209,8 +220,8 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 				code = "FABRIAL_RECEIPT_SYMLINK_REJECTED"
 			}
 			return emitReceiptError(stderr, asJSON, showWhy, receipt.ExitPolicyDeny, code,
-				fmt.Sprintf("Could not load Ed25519 public key from %s", pubKeyPath),
-				"fabrial receipt verify --pubkey-b64 <base64-ed25519-pubkey>",
+				fmt.Sprintf("Could not load ML-DSA-87 public key from %s", pubKeyPath),
+				"fabrial receipt verify --pubkey-b64 <base64-mldsa87-pubkey>",
 				"Verification fails closed on unreadable, symlinked, or malformed public keys.",
 				pErr.Error())
 		}
@@ -249,7 +260,7 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 			if sErr != nil {
 				return emitReceiptError(stderr, asJSON, showWhy, receipt.ExitPolicyDeny, "FABRIAL_RECEIPT_PUBKEY_UNAVAILABLE",
 					fmt.Sprintf("Failed to initialize Locksmith signer for session %s", sid),
-					"fabrial receipt verify --pubkey-b64 <base64-ed25519-pubkey>",
+					"fabrial receipt verify --pubkey-b64 <base64-mldsa87-pubkey>",
 					"Start Locksmith (`fabrial daemon start`) or supply --pubkey-b64 for offline verification.",
 					sErr.Error())
 			}
@@ -261,14 +272,14 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 				}
 				return emitReceiptError(stderr, asJSON, showWhy, receipt.ExitPolicyDeny, code,
 					fmt.Sprintf("Could not retrieve session public key for %s from Locksmith", sid),
-					"fabrial receipt verify --pubkey-b64 <base64-ed25519-pubkey>",
-					"Verification fails closed without an attested Ed25519 public key.",
+					"fabrial receipt verify --pubkey-b64 <base64-mldsa87-pubkey>",
+					"Verification fails closed without an attested ML-DSA-87 public key.",
 					kErr.Error())
 			}
 			pub = fetchedPub
 		}
 
-		verified, vErr := store.VerifySession(sid, pub)
+		verified, vErr := store.VerifySessionWithStrict(sid, pub, strictCNSA2)
 		if vErr != nil {
 			return mapStoreError(stderr, asJSON, showWhy, vErr)
 		}
@@ -303,7 +314,7 @@ func runReceiptVerify(args []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "✓ fabrial: verified %d signed BLPR-v1 receipt(s) across %d session(s)\n",
 		out.VerifiedCount, len(out.Sessions))
 	_, _ = fmt.Fprintf(stdout, "  Next: fabrial receipt status\n")
-	whyLine := "All DSSE Ed25519 signatures, SPIFFE session keyIDs, and in-toto Statement v1 schemas passed fail-closed verification."
+	whyLine := "All DSSE ML-DSA-87 signatures, SPIFFE session keyIDs, and in-toto Statement v1 schemas passed fail-closed verification."
 	if !showWhy {
 		whyLine += " (re-run with --why for receipt details)"
 	}
@@ -483,8 +494,22 @@ func runReceiptStatus(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func readPublicKeyFile(path string) (ed25519.PublicKey, error) {
-	fi, err := os.Lstat(path)
+func readPublicKeyFile(path string) (*mldsa.PublicKey, error) {
+	const maxPubKeyFileBytes = 8192
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(absPath)
+	base := filepath.Base(absPath)
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	fi, err := root.Lstat(base)
 	if err != nil {
 		return nil, err
 	}
@@ -494,19 +519,35 @@ func readPublicKeyFile(path string) (ed25519.PublicKey, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("pubkey path %s is not a regular file", path)
 	}
-	raw, err := os.ReadFile(path)
+	f, err := root.Open(base)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) == ed25519.PublicKeySize {
-		return ed25519.PublicKey(raw), nil
+	defer func() { _ = f.Close() }()
+
+	fstat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fstat.Mode().IsRegular() {
+		return nil, fmt.Errorf("pubkey path %s is not a regular file", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPubKeyFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxPubKeyFileBytes {
+		return nil, fmt.Errorf("pubkey file %s exceeds %d byte limit", path, maxPubKeyFileBytes)
+	}
+	if len(raw) == receipt.MLDSA87PubKeySize {
+		return mldsa.NewPublicKey(mldsa.MLDSA87(), raw)
 	}
 	trimmed := strings.TrimSpace(string(raw))
 	decoded, err := base64.StdEncoding.DecodeString(trimmed)
-	if err != nil || len(decoded) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("pubkey file %s must contain 32 raw bytes or base64-encoded Ed25519 public key", path)
+	if err != nil || len(decoded) != receipt.MLDSA87PubKeySize {
+		return nil, fmt.Errorf("pubkey file %s must contain 2592 raw bytes or base64-encoded ML-DSA-87 public key", path)
 	}
-	return ed25519.PublicKey(decoded), nil
+	return mldsa.NewPublicKey(mldsa.MLDSA87(), decoded)
 }
 
 func mapStoreError(stderr io.Writer, asJSON, showWhy bool, err error) int {

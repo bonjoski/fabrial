@@ -53,7 +53,7 @@ func TestFabrial_TrustCommand(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
 		t.Fatalf("unmarshal trust result: %v (raw=%s)", err, stdout.String())
 	}
-	if res.Name != "airlock" || res.ModulePath != "github.com/bonjoski/airlock" || !pillars.IsValidSHA256Hex(res.SHA256) {
+	if res.Name != "airlock" || res.ModulePath != "github.com/bonjoski/airlock" || !pillars.IsValidSHA512Hex(res.SHA512) {
 		t.Fatalf("unexpected trust result: %+v", res)
 	}
 
@@ -61,7 +61,7 @@ func TestFabrial_TrustCommand(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	code = runTrust([]string{"list"}, storePath, lookup, &stdout, &stderr)
-	if code != 0 || !strings.Contains(stdout.String(), res.SHA256) {
+	if code != 0 || !strings.Contains(stdout.String(), res.SHA512) {
 		t.Fatalf("runTrust list failed (code=%d): out=%q err=%q", code, stdout.String(), stderr.String())
 	}
 

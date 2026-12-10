@@ -1,8 +1,7 @@
 package receipt
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,17 +15,19 @@ import (
 // 1-byte payload tamper, swapped keyid, unsigned envelope, wrong predicateType,
 // wrong payloadType, and wrong signing key all fail closed.
 func TestReceipt_RejectsForgedUnsignedAndTamperedPayload(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub := priv.PublicKey()
+	otherPriv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherPub := otherPriv.PublicKey()
 
 	sessionID := "sess_01ADVTEST1234"
-	signer, err := NewLocalEd25519Signer(sessionID, priv)
+	signer, err := NewLocalMLDSA87Signer(sessionID, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +92,10 @@ func TestReceipt_RejectsForgedUnsignedAndTamperedPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrongPredPAE := PAE(DSSEPayloadType, wrongPredBytes)
-	wrongPredSig := ed25519.Sign(priv, wrongPredPAE)
+	wrongPredSig, err := priv.Sign(nil, wrongPredPAE, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	wrongPredEnv := &DSSEEnvelope{
 		PayloadType: DSSEPayloadType,
 		Payload:     base64.StdEncoding.EncodeToString(wrongPredBytes),
@@ -137,12 +141,13 @@ func TestReceipt_RejectsSymlinkReceiptDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
+	pub := priv.PublicKey()
 	sessionID := "sess_01SYMLINKTEST"
-	signer, err := NewLocalEd25519Signer(sessionID, priv)
+	signer, err := NewLocalMLDSA87Signer(sessionID, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,17 +235,18 @@ func TestConcurrentReceipts_N8NoLockContention(t *testing.T) {
 		go func(agentIdx int) {
 			defer wg.Done()
 
-			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 			if err != nil {
 				errCh <- err
 				return
 			}
+			pub := priv.PublicKey()
 			sessionID, err := NewSessionID()
 			if err != nil {
 				errCh <- err
 				return
 			}
-			signer, err := NewLocalEd25519Signer(sessionID, priv)
+			signer, err := NewLocalMLDSA87Signer(sessionID, priv)
 			if err != nil {
 				errCh <- err
 				return

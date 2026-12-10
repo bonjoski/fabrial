@@ -3,7 +3,7 @@ package policy
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -539,7 +539,7 @@ type epvpCacheEntry struct {
 }
 
 func computeCacheKey(tool, binPath string, compactPolicy []byte) string {
-	h := sha256.New()
+	h := sha512.New()
 	_, _ = h.Write([]byte(EPVPProtocolVersion))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(tool))

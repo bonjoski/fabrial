@@ -1,18 +1,18 @@
 package auth
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"testing"
 	"time"
 )
 
 func TestPolicyBundle_OpaquePoliciesSignVerifyAndEffectivePolicies(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("keygen: %v", err)
 	}
+	pub := priv.PublicKey()
 
 	bundle := &PolicyBundle{
 		TenantID:   "local-dev",

@@ -4,8 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"net"
@@ -124,12 +123,14 @@ func TestDefaultEvaluator_AllowsBenignCommands(t *testing.T) {
 		"cargo add serde",
 	}
 
+	benignDir := t.TempDir()
 	for _, cmd := range benign {
 		dec, err := eval.Evaluate(context.Background(), &NormalizedHookInput{
 			Client:   ClientClaude,
 			Event:    EventPreTool,
 			ToolName: "Bash",
 			Command:  cmd,
+			CWD:      benignDir,
 		})
 		if err != nil {
 			t.Fatalf("Evaluate(%q) returned error: %v", cmd, err)
@@ -238,10 +239,11 @@ func TestDefaultEvaluator_EmitsAtomicBLPRReceiptOnDeny(t *testing.T) {
 	sessionID := "sess_hooktest001"
 	receiptDir := filepath.Join(worktree, ".fabrial", "receipts", sessionID)
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
+	pub := priv.PublicKey()
 
 	// Start a local mock Locksmith UDS signer to verify amortized UDS signing (0 Touch ID)
 	sockDir := shortSockDir(t, "fh-ls-")
@@ -277,7 +279,7 @@ func TestDefaultEvaluator_EmitsAtomicBLPRReceiptOnDeny(t *testing.T) {
 					return
 				}
 				pae, _ := base64.StdEncoding.DecodeString(req.PAEB64)
-				sig := ed25519.Sign(priv, pae)
+				sig, _ := priv.Sign(nil, pae, nil)
 				resp := map[string]string{
 					"status":  "GRANTED",
 					"keyid":   receipt.SessionKeyID(req.SessionID),

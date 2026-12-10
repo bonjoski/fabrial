@@ -3,7 +3,7 @@ package hooks
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -345,7 +345,7 @@ func TestPushGateUserTrustStoreBlocksUntrustedRepoExternalScanner(t *testing.T) 
 		t.Fatal(err)
 	}
 	rawBin, _ := os.ReadFile(fakeScanner)
-	sum := sha256.Sum256(rawBin)
+	sum := sha512.Sum512(rawBin)
 	pinHex := hex.EncodeToString(sum[:])
 
 	emptyTrustStore := filepath.Join(t.TempDir(), "trusted-pillars.json")

@@ -3,9 +3,8 @@ package receipt
 import (
 	"bufio"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
+	"crypto/mldsa"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -24,13 +23,13 @@ func makeTestStatement(t *testing.T, sessionID, tool, stage string) *Statement {
 	if err != nil {
 		t.Fatalf("NewReceiptID: %v", err)
 	}
-	sum := sha256.Sum256([]byte("package-lock.json"))
+	sum := sha512.Sum512([]byte("package-lock.json"))
 	return &Statement{
 		Type: StatementTypeV1,
 		Subject: []Subject{
 			{
 				Name:   "package-lock.json",
-				Digest: map[string]string{"sha256": hex.EncodeToString(sum[:])},
+				Digest: map[string]string{"sha512": hex.EncodeToString(sum[:])},
 			},
 		},
 		PredicateType: PredicateTypeV1,
@@ -56,18 +55,19 @@ func makeTestStatement(t *testing.T, sessionID, tool, stage string) *Statement {
 }
 
 func TestDSSE_SignAndVerifyRoundTrip(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
+	pub := priv.PublicKey()
 
 	sessionID, err := NewSessionID()
 	if err != nil {
 		t.Fatalf("NewSessionID: %v", err)
 	}
-	signer, err := NewLocalEd25519Signer(sessionID, priv)
+	signer, err := NewLocalMLDSA87Signer(sessionID, priv)
 	if err != nil {
-		t.Fatalf("NewLocalEd25519Signer: %v", err)
+		t.Fatalf("NewLocalMLDSA87Signer: %v", err)
 	}
 
 	stmt := makeTestStatement(t, sessionID, "argus", string(StageScaffoldingDeps))
@@ -109,12 +109,13 @@ func TestStore_AtomicWriteAndGitExclude(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
+	pub := priv.PublicKey()
 	sessionID := "sess_01JDX9J00TEST"
-	signer, err := NewLocalEd25519Signer(sessionID, priv)
+	signer, err := NewLocalMLDSA87Signer(sessionID, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,10 +202,11 @@ func TestStore_AtomicWriteAndGitExclude(t *testing.T) {
 }
 
 func TestLocksmithUDSSigner_SignAndGetPubKey(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
+	pub := priv.PublicKey()
 	sessionID := "sess_01LOCKSMITHUDS"
 
 	// Short path in os.TempDir to avoid macOS 104-char sun_path limit
@@ -244,18 +246,18 @@ func TestLocksmithUDSSigner_SignAndGetPubKey(t *testing.T) {
 				switch req.Action {
 				case actionSignDSSE:
 					pae, _ := base64.StdEncoding.DecodeString(req.PAEB64)
-					sig := ed25519.Sign(priv, pae)
+					sig, _ := priv.Sign(nil, pae, nil)
 					resp = locksmithResponse{
 						Status:    "GRANTED",
 						KeyID:     SessionKeyID(req.SessionID),
 						SigB64:    base64.StdEncoding.EncodeToString(sig),
-						PubKeyB64: base64.StdEncoding.EncodeToString(pub),
+						PubKeyB64: base64.StdEncoding.EncodeToString(pub.Bytes()),
 					}
 				case actionGetSessionPubKey:
 					resp = locksmithResponse{
 						Status:    "GRANTED",
 						KeyID:     SessionKeyID(req.SessionID),
-						PubKeyB64: base64.StdEncoding.EncodeToString(pub),
+						PubKeyB64: base64.StdEncoding.EncodeToString(pub.Bytes()),
 					}
 				default:
 					resp = locksmithResponse{Status: "DENIED", Error: "unknown action"}

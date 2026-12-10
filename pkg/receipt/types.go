@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -56,6 +57,7 @@ var (
 	receiptIDRe      = regexp.MustCompile(`^rcpt_[0-9A-Za-z]+$`)
 	sessionIDRe      = regexp.MustCompile(`^sess_[0-9A-Za-z]+$`)
 	keyIDRe          = regexp.MustCompile(`^spiffe://bonjoski\.local/session/sess_[0-9A-Za-z]+$`)
+	sha512HexRe      = regexp.MustCompile(`^[a-f0-9]{128}$`)
 	sha256HexRe      = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	extraDigestHexRe = regexp.MustCompile(`^[a-f0-9]{64,128}$`)
 	headSHARe        = regexp.MustCompile(`^[a-f0-9]{7,64}$`)
@@ -209,12 +211,22 @@ func ValidateStatement(stmt *Statement) error {
 		if len(sub.Name) == 0 || len(sub.Name) > 512 {
 			return fmt.Errorf("subject[%d].name length must be 1..512", i)
 		}
-		sha, ok := sub.Digest["sha256"]
-		if !ok || !sha256HexRe.MatchString(sha) {
+		sha512Val, has512 := sub.Digest["sha512"]
+		sha256Val, has256 := sub.Digest["sha256"]
+		if !has512 && !has256 {
+			return fmt.Errorf("subject[%d].digest must contain sha512 (128-hex) or sha256 (64-hex)", i)
+		}
+		if has512 && !sha512HexRe.MatchString(sha512Val) {
+			return fmt.Errorf("subject[%d].digest.sha512 must be 128 lowercase hex chars", i)
+		}
+		if has256 && !sha256HexRe.MatchString(sha256Val) {
 			return fmt.Errorf("subject[%d].digest.sha256 must be 64 lowercase hex chars", i)
 		}
+		if !has512 && os.Getenv("FABRIAL_CNSA2_STRICT") == "1" {
+			return fmt.Errorf("subject[%d].digest.sha512 is required under FABRIAL_CNSA2_STRICT=1", i)
+		}
 		for algo, val := range sub.Digest {
-			if algo == "sha256" {
+			if algo == "sha256" || algo == "sha512" {
 				continue
 			}
 			if !extraDigestHexRe.MatchString(val) {

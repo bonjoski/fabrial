@@ -2,6 +2,7 @@ package pillars
 
 import (
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -18,10 +19,10 @@ import (
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
 
-// TrustStoreVersion is the schema version for ~/.fabrial/trusted-pillars.json.
-const TrustStoreVersion = 1
+// TrustStoreVersion is the schema version for ~/.fabrial/trusted-pillars.json (v2 = CNSA 2.0 SHA-512).
+const TrustStoreVersion = 2
 
-// TrustStore persists user-pinned SHA-256 binary digests for local pillars.
+// TrustStore persists user-pinned SHA-512 (or legacy transition SHA-256) binary digests for local pillars.
 type TrustStore struct {
 	Version   int               `json:"version"`
 	UpdatedAt string            `json:"updated_at,omitempty"`
@@ -37,7 +38,23 @@ func DefaultTrustStorePath() string {
 	return filepath.Join(home, ".fabrial", "trusted-pillars.json")
 }
 
-// ComputeFileSHA256 streams the contents of path and returns its lowercase hex SHA-256 digest.
+// ComputeFileSHA512 streams the contents of path and returns its lowercase hex SHA-512 digest.
+func ComputeFileSHA512(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open binary %q for SHA-512 verification: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	h := sha512.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("hash binary %q: %w", path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ComputeFileSHA256 streams the contents of path and returns its lowercase hex SHA-256 digest
+// for backward-compatible verification of legacy v1 64-hex pins during transition.
 func ComputeFileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -45,11 +62,44 @@ func ComputeFileSHA256(path string) (string, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	// cbom:ignore-non-crypto reason="backward-compatible v1 trusted-pillars.json pin verification alongside sha512"
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", fmt.Errorf("hash binary %q: %w", path, err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ComputeFileDualDigests streams path once and returns both SHA-512 and SHA-256 hex digests
+// for mixed-algorithm AND verification when fabrial.yaml and trusted-pillars.json span v1/v2.
+func ComputeFileDualDigests(path string) (sha512Hex string, sha256Hex string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", fmt.Errorf("open binary %q for dual digest verification: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	h512 := sha512.New()
+	// cbom:ignore-non-crypto reason="backward-compatible mixed v1/v2 pin AND-verification alongside sha512"
+	h256 := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(h512, h256), f); err != nil {
+		return "", "", fmt.Errorf("hash binary %q: %w", path, err)
+	}
+	return hex.EncodeToString(h512.Sum(nil)), hex.EncodeToString(h256.Sum(nil)), nil
+}
+
+// IsValidSHA512Hex validates that s is a canonical 128-character lowercase hexadecimal SHA-512 digest.
+func IsValidSHA512Hex(s string) bool {
+	if len(s) != 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsValidSHA256Hex validates that s is a canonical 64-character lowercase hexadecimal SHA-256 digest.
@@ -66,7 +116,17 @@ func IsValidSHA256Hex(s string) bool {
 	return true
 }
 
-// NormalizeSHA256 strips an optional "sha256:" prefix and lowercases the hex digest.
+// NormalizeSHA512 strips an optional "sha512:" prefix and lowercases the 128-hex digest.
+func NormalizeSHA512(raw string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	clean = strings.TrimPrefix(clean, "sha512:")
+	if !IsValidSHA512Hex(clean) {
+		return "", fmt.Errorf("invalid SHA-512 digest %q (expected 128 hex characters)", raw)
+	}
+	return clean, nil
+}
+
+// NormalizeSHA256 strips an optional "sha256:" prefix and lowercases the 64-hex digest.
 func NormalizeSHA256(raw string) (string, error) {
 	clean := strings.ToLower(strings.TrimSpace(raw))
 	clean = strings.TrimPrefix(clean, "sha256:")
@@ -74,6 +134,33 @@ func NormalizeSHA256(raw string) (string, error) {
 		return "", fmt.Errorf("invalid SHA-256 digest %q (expected 64 hex characters)", raw)
 	}
 	return clean, nil
+}
+
+// NormalizePinDigest parses a CNSA 2.0 SHA-512 (128-hex) or legacy SHA-256 (64-hex) pin digest.
+// Returns (algo, hexDigest, error) where algo is "sha512" or "sha256".
+func NormalizePinDigest(raw string) (string, string, error) {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(clean, "sha512:") {
+		h := strings.TrimPrefix(clean, "sha512:")
+		if !IsValidSHA512Hex(h) {
+			return "", "", fmt.Errorf("invalid SHA-512 digest %q (expected 128 hex characters)", raw)
+		}
+		return "sha512", h, nil
+	}
+	if strings.HasPrefix(clean, "sha256:") {
+		h := strings.TrimPrefix(clean, "sha256:")
+		if !IsValidSHA256Hex(h) {
+			return "", "", fmt.Errorf("invalid SHA-256 digest %q (expected 64 hex characters)", raw)
+		}
+		return "sha256", h, nil
+	}
+	if IsValidSHA512Hex(clean) {
+		return "sha512", clean, nil
+	}
+	if IsValidSHA256Hex(clean) {
+		return "sha256", clean, nil
+	}
+	return "", "", fmt.Errorf("invalid digest %q (expected 128-hex SHA-512 or legacy 64-hex SHA-256)", raw)
 }
 
 // LoadTrustStore reads a local trust store file with strict non-symlink and permission hygiene.
@@ -127,7 +214,10 @@ func LoadTrustStore(path string) (*TrustStore, error) {
 		if name == "" {
 			continue
 		}
-		dig, err := NormalizeSHA256(v)
+		if _, dup := normalized[name]; dup {
+			return nil, fmt.Errorf("trust store %q contains duplicate case-variant key for %q (fail-closed)", path, name)
+		}
+		_, dig, err := NormalizePinDigest(v)
 		if err != nil {
 			return nil, fmt.Errorf("trust store %q invalid digest for %q: %w", path, name, err)
 		}
@@ -171,7 +261,10 @@ func SaveTrustStore(path string, ts *TrustStore) error {
 		if name == "" {
 			continue
 		}
-		dig, err := NormalizeSHA256(v)
+		if _, dup := out.Digests[name]; dup {
+			return fmt.Errorf("duplicate case-variant digest key for %q (fail-closed)", name)
+		}
+		_, dig, err := NormalizePinDigest(v)
 		if err != nil {
 			return fmt.Errorf("invalid digest for %q: %w", name, err)
 		}
@@ -225,11 +318,12 @@ type TrustPillarResult struct {
 	Name       string `json:"name"`
 	BinaryPath string `json:"binary_path"`
 	ModulePath string `json:"module_path"`
-	SHA256     string `json:"sha256"`
+	SHA512     string `json:"sha512"`
+	SHA256     string `json:"sha256,omitempty"`
 	StorePath  string `json:"store_path"`
 }
 
-// TrustPillar verifies Layers 1 & 2 for name using lookup, computes its SHA-256 digest,
+// TrustPillar verifies Layers 1 & 2 for name using lookup, computes its SHA-512 digest,
 // and persists the cryptographic pin into storePath.
 func TrustPillar(name, storePath string, lookup LookupFunc) (*TrustPillarResult, error) {
 	cleanName := strings.ToLower(strings.TrimSpace(name))
@@ -248,7 +342,7 @@ func TrustPillar(name, storePath string, lookup LookupFunc) (*TrustPillarResult,
 	if !ok {
 		return nil, fmt.Errorf("binary %q failed provenance or filesystem hygiene verification", binPath)
 	}
-	digest, err := ComputeFileSHA256(resolved)
+	digest, err := ComputeFileSHA512(resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -267,13 +361,13 @@ func TrustPillar(name, storePath string, lookup LookupFunc) (*TrustPillarResult,
 		Name:       cleanName,
 		BinaryPath: resolved,
 		ModulePath: modPath,
-		SHA256:     digest,
+		SHA512:     digest,
 		StorePath:  storePath,
 	}, nil
 }
 
 // TrustExternalTool verifies Layer 2 filesystem/UID/symlink hygiene for an external
-// (non-built-in) CLI tool such as a custom push_gate.scanner, computes its SHA-256 digest,
+// (non-built-in) CLI tool such as a custom push_gate.scanner, computes its SHA-512 digest,
 // and persists the pin into the user-owned local trust store.
 func TrustExternalTool(name, storePath string, lookup LookupFunc) (*TrustPillarResult, error) {
 	cleanName := strings.ToLower(strings.TrimSpace(name))
@@ -291,7 +385,7 @@ func TrustExternalTool(name, storePath string, lookup LookupFunc) (*TrustPillarR
 	if !ok {
 		return nil, fmt.Errorf("binary %q failed filesystem/ownership hygiene verification", binPath)
 	}
-	digest, err := ComputeFileSHA256(resolved)
+	digest, err := ComputeFileSHA512(resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -310,14 +404,14 @@ func TrustExternalTool(name, storePath string, lookup LookupFunc) (*TrustPillarR
 		Name:       cleanName,
 		BinaryPath: resolved,
 		ModulePath: modPath,
-		SHA256:     digest,
+		SHA512:     digest,
 		StorePath:  storePath,
 	}, nil
 }
 
 // VerifyUserTrustStorePin enforces that an external (non-built-in) tool is explicitly
 // pinned in the user-owned local trust store (not merely in an untrusted repository's
-// fabrial.yaml) and that binaryPath's SHA-256 matches the user pin.
+// fabrial.yaml) and that binaryPath's SHA-512 (or legacy SHA-256) matches the user pin.
 func VerifyUserTrustStorePin(name, binaryPath, storePath string) (string, error) {
 	cleanName := strings.ToLower(strings.TrimSpace(name))
 	if storePath == "" {
@@ -331,17 +425,25 @@ func VerifyUserTrustStorePin(name, binaryPath, storePath string) (string, error)
 	if !ok || strings.TrimSpace(expectedHex) == "" {
 		return "", NewUnpinnedExternalToolError(cleanName, binaryPath)
 	}
-	expectedNorm, err := NormalizeSHA256(expectedHex)
+	algo, expectedNorm, err := NormalizePinDigest(expectedHex)
 	if err != nil {
 		return "", newExternalDigestMismatchError(cleanName, binaryPath, fmt.Sprintf("invalid user trust store digest: %v", err))
 	}
-	actual, err := ComputeFileSHA256(binaryPath)
+	if algo == "sha256" && os.Getenv("FABRIAL_CNSA2_STRICT") == "1" {
+		return "", newExternalDigestMismatchError(cleanName, binaryPath, "legacy SHA-256 pin rejected under FABRIAL_CNSA2_STRICT=1; re-pin with fabrial trust external")
+	}
+	var actual string
+	if algo == "sha512" {
+		actual, err = ComputeFileSHA512(binaryPath)
+	} else {
+		actual, err = ComputeFileSHA256(binaryPath)
+	}
 	if err != nil {
 		return "", newExternalDigestMismatchError(cleanName, binaryPath, fmt.Sprintf("hash error: %v", err))
 	}
 	if subtle.ConstantTimeCompare([]byte(actual), []byte(expectedNorm)) != 1 {
 		return actual, newExternalDigestMismatchError(cleanName, binaryPath,
-			fmt.Sprintf("SHA-256 mismatch against user trust store (got %s..., expected %s...)", actual[:16], expectedNorm[:16]))
+			fmt.Sprintf("%s mismatch against user trust store (got %s..., expected %s...)", strings.ToUpper(algo), actual[:16], expectedNorm[:16]))
 	}
 	return actual, nil
 }
@@ -360,7 +462,7 @@ func NewUnpinnedExternalToolError(name, binaryPath string) *ux.FixForwardError {
 		Code:           "FABRIAL_EXTERNAL_TOOL_UNPINNED",
 		Summary:        fmt.Sprintf("External tool %q (%s) is not pinned in your local user trust store", name, binaryPath),
 		RemediationCmd: fmt.Sprintf("fabrial trust external %s", name),
-		WhyOneLiner:    "Non-built-in external scanners require an explicit SHA-256 pin in ~/.fabrial/trusted-pillars.json before execution.",
+		WhyOneLiner:    "Non-built-in external scanners require an explicit SHA-512 (or legacy transition SHA-256) pin in ~/.fabrial/trusted-pillars.json before execution.",
 		ExitCode:       ExitCodeRequiredMissing,
 	}
 }
@@ -402,117 +504,167 @@ func ListTrustedPillars(storePath string) (*TrustStore, []string, error) {
 	return ts, names, nil
 }
 
-// expectedPinForPillar merges fabrial.yaml pillar_digests and the local trust store.
-// If BOTH specify a digest for the same pillar and they disagree, it fails closed.
-func expectedPinForPillar(name string, req Requirements, trustStorePath string) (string, bool, error) {
+type pinSpec struct {
+	algo string
+	hex  string
+}
+
+// expectedPinsForPillar merges fabrial.yaml pillar_digests and the local trust store.
+// Rejects case-variant duplicate keys deterministically. If both sources specify the SAME
+// algorithm and disagree, it fails closed immediately. If they specify different algorithms
+// (sha512 + legacy sha256 during upgrade), both pins are returned for AND-verification.
+func expectedPinsForPillar(name string, req Requirements, trustStorePath string) ([]pinSpec, error) {
 	cleanName := strings.ToLower(strings.TrimSpace(name))
 
-	resolveMapPin := func(m map[string]string, sourceLabel string) (string, bool, error) {
+	resolveMapPin := func(m map[string]string, sourceLabel string) (pinSpec, bool, error) {
+		var matched pinSpec
+		found := false
 		for k, v := range m {
 			ck := strings.ToLower(strings.TrimSpace(k))
-			if ck == cleanName {
-				dig, err := NormalizeSHA256(v)
-				if err != nil {
-					return "", false, fmt.Errorf("%s.%s: %w", sourceLabel, cleanName, err)
-				}
-				return dig, true, nil
+			if ck != cleanName {
+				continue
 			}
+			if found {
+				return pinSpec{}, false, fmt.Errorf("%s contains duplicate case-variant keys for %q (fail-closed)", sourceLabel, cleanName)
+			}
+			algo, dig, err := NormalizePinDigest(v)
+			if err != nil {
+				return pinSpec{}, false, fmt.Errorf("%s.%s: %w", sourceLabel, cleanName, err)
+			}
+			matched = pinSpec{algo: algo, hex: dig}
+			found = true
 		}
-		return "", false, nil
+		return matched, found, nil
 	}
 
 	policyPin, hasPolicyPin, err := resolveMapPin(req.PillarDigests, "fabrial.yaml pillar_digests")
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
 
-	var storePin string
+	var storePin pinSpec
 	var hasStorePin bool
 	if trustStorePath != "" {
 		ts, err := LoadTrustStore(trustStorePath)
 		if err != nil {
-			return "", false, err
+			return nil, err
 		}
 		storePin, hasStorePin, err = resolveMapPin(ts.Digests, "trust store")
 		if err != nil {
-			return "", false, err
+			return nil, err
 		}
 	}
 
 	if hasPolicyPin && hasStorePin {
-		if subtle.ConstantTimeCompare([]byte(policyPin), []byte(storePin)) != 1 {
-			return "", true, fmt.Errorf("conflicting SHA-256 pins for %s between fabrial.yaml (%s) and trust store (%s)", cleanName, policyPin[:12], storePin[:12])
+		if policyPin.algo == storePin.algo {
+			if subtle.ConstantTimeCompare([]byte(policyPin.hex), []byte(storePin.hex)) != 1 {
+				return nil, fmt.Errorf("conflicting %s pins for %s between fabrial.yaml (%s) and trust store (%s)", strings.ToUpper(policyPin.algo), cleanName, policyPin.hex[:12], storePin.hex[:12])
+			}
+			return []pinSpec{policyPin}, nil
 		}
-		return policyPin, true, nil
+		// Distinct algorithms (sha512 + legacy sha256): verify BOTH against the identical binary on disk (AND semantics).
+		return []pinSpec{policyPin, storePin}, nil
 	}
 	if hasPolicyPin {
-		return policyPin, true, nil
+		return []pinSpec{policyPin}, nil
 	}
 	if hasStorePin {
-		return storePin, true, nil
+		return []pinSpec{storePin}, nil
 	}
-	return "", false, nil
+	return nil, nil
 }
 
-// VerifyPinnedDigest enforces Layer 3 cryptographic SHA-256 digest pinning on resolvedPath.
+// VerifyPinnedDigest enforces Layer 3 cryptographic SHA-512 (or legacy transition SHA-256) digest pinning on resolvedPath.
 // Returns (actualDigest, nil) on success, or a fail-closed exit-126 *ux.FixForwardError on
 // mismatch, tampering, invalid pin, or unpinned binary under StrictPillarPinning.
 func VerifyPinnedDigest(p Pillar, resolvedPath string, req Requirements, trustStorePath string) (string, error) {
-	expected, pinned, err := expectedPinForPillar(string(p), req, trustStorePath)
+	pins, err := expectedPinsForPillar(string(p), req, trustStorePath)
 	if err != nil {
 		return "", NewDigestMismatchError(p, resolvedPath, err.Error())
 	}
 
-	if !pinned {
+	if len(pins) == 0 {
 		if req.StrictPillarPinning {
 			return "", NewUnpinnedPillarError(p, resolvedPath)
 		}
 		return "", nil
 	}
 
-	actual, err := ComputeFileSHA256(resolvedPath)
+	strictCNSA2 := os.Getenv("FABRIAL_CNSA2_STRICT") == "1"
+	need512 := false
+	need256 := false
+	for _, pin := range pins {
+		if pin.algo == "sha256" {
+			if strictCNSA2 {
+				return "", NewDigestMismatchError(p, resolvedPath, "legacy SHA-256 pin rejected under FABRIAL_CNSA2_STRICT=1; re-pin with fabrial trust pillar")
+			}
+			need256 = true
+		} else {
+			need512 = true
+		}
+	}
+
+	var actual512, actual256 string
+	switch {
+	case need512 && need256:
+		actual512, actual256, err = ComputeFileDualDigests(resolvedPath)
+	case need512:
+		actual512, err = ComputeFileSHA512(resolvedPath)
+	default:
+		actual256, err = ComputeFileSHA256(resolvedPath)
+	}
 	if err != nil {
 		return "", NewDigestMismatchError(p, resolvedPath, err.Error())
 	}
-	if subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
-		return actual, NewDigestMismatchError(
-			p,
-			resolvedPath,
-			fmt.Sprintf("SHA-256 mismatch (got %s..., expected %s...)", actual[:16], expected[:16]),
-		)
+
+	for _, pin := range pins {
+		actual := actual512
+		if pin.algo == "sha256" {
+			actual = actual256
+		}
+		if subtle.ConstantTimeCompare([]byte(actual), []byte(pin.hex)) != 1 {
+			return actual, NewDigestMismatchError(
+				p,
+				resolvedPath,
+				fmt.Sprintf("%s mismatch (got %s..., expected %s...)", strings.ToUpper(pin.algo), actual[:16], pin.hex[:16]),
+			)
+		}
 	}
-	return actual, nil
+	if actual512 != "" {
+		return actual512, nil
+	}
+	return actual256, nil
 }
 
 // NewDigestMismatchError constructs a calm UB-CLI-v2 fail-closed FixForwardError (exit 126)
-// when a discovered binary fails SHA-256 digest verification (defeating forged Go binaries).
+// when a discovered binary fails cryptographic digest verification (defeating forged Go binaries).
 func NewDigestMismatchError(p Pillar, binaryPath, detail string) *ux.FixForwardError {
 	name := p.DisplayName()
 	bin := string(p)
-	summary := fmt.Sprintf("Pillar %s (%s) failed cryptographic SHA-256 digest verification: %s", name, binaryPath, detail)
+	summary := fmt.Sprintf("Pillar %s (%s) failed cryptographic digest verification: %s", name, binaryPath, detail)
 	return &ux.FixForwardError{
 		Tool:           "fabrial",
 		Code:           "FABRIAL_PILLAR_DIGEST_MISMATCH",
 		Summary:        summary,
 		RemediationCmd: fmt.Sprintf("Verify binary provenance then run: fabrial trust pillar %s", bin),
-		WhyOneLiner:    fmt.Sprintf("The %s binary on disk does not match its pinned SHA-256 digest; Fabrial refuses to execute an unverified or tampered binary.", name),
-		DeepWhy:        fmt.Sprintf("Go debug/buildinfo prevents accidental name collisions, while SHA-256 pinning cryptographically blocks forged or trojanized %s binaries. Re-pin only after confirming a legitimate upgrade.", bin),
+		WhyOneLiner:    fmt.Sprintf("The %s binary on disk does not match its pinned cryptographic digest; Fabrial refuses to execute an unverified or tampered binary.", name),
+		DeepWhy:        fmt.Sprintf("Go debug/buildinfo prevents accidental name collisions, while SHA-512 pinning cryptographically blocks forged or trojanized %s binaries. Re-pin only after confirming a legitimate upgrade.", bin),
 		References:     []string{"README.md"},
 		ExitCode:       ExitCodeRequiredMissing,
 	}
 }
 
 // NewUnpinnedPillarError constructs a calm UB-CLI-v2 fail-closed FixForwardError (exit 126)
-// when strict_pillar_pinning: true is active and a pillar has no SHA-256 pin.
+// when strict_pillar_pinning: true is active and a pillar has no cryptographic pin.
 func NewUnpinnedPillarError(p Pillar, binaryPath string) *ux.FixForwardError {
 	name := p.DisplayName()
 	bin := string(p)
 	return &ux.FixForwardError{
 		Tool:           "fabrial",
 		Code:           "FABRIAL_PILLAR_UNPINNED",
-		Summary:        fmt.Sprintf("Pillar %s (%s) has no trusted SHA-256 pin while strict_pillar_pinning: true is active", name, binaryPath),
+		Summary:        fmt.Sprintf("Pillar %s (%s) has no trusted digest pin while strict_pillar_pinning: true is active", name, binaryPath),
 		RemediationCmd: fmt.Sprintf("fabrial trust pillar %s", bin),
-		WhyOneLiner:    fmt.Sprintf("strict_pillar_pinning: true requires every loaded %s binary to match an explicit SHA-256 digest pin.", name),
+		WhyOneLiner:    fmt.Sprintf("strict_pillar_pinning: true requires every loaded %s binary to match an explicit SHA-512 digest pin.", name),
 		DeepWhy:        "Strict pinning prevents an adversary with local PATH write access from dropping a freshly compiled Go binary claiming our module path.",
 		References:     []string{"README.md"},
 		ExitCode:       ExitCodeRequiredMissing,

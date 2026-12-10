@@ -38,12 +38,17 @@ func runTrust(args []string, storePath string, lookup pillars.LookupFunc, stdout
 			return 0
 		}
 		if len(names) == 0 {
-			fmt.Fprintln(stdout, "No pillar SHA-256 digests pinned yet. Run: fabrial trust pillar <airlock|argus|locksmith|...>")
+			fmt.Fprintln(stdout, "No pillar SHA-512 digests pinned yet. Run: fabrial trust pillar <airlock|argus|locksmith|...>")
 			return 0
 		}
-		fmt.Fprintf(stdout, "Trusted pillar SHA-256 pins (%s):\n", storePath)
+		fmt.Fprintf(stdout, "Trusted pillar digest pins (%s):\n", storePath)
 		for _, n := range names {
-			fmt.Fprintf(stdout, "  • %-12s sha256:%s\n", n, ts.Digests[n])
+			algo, dig, err := pillars.NormalizePinDigest(ts.Digests[n])
+			if err != nil {
+				algo = "digest"
+				dig = ts.Digests[n]
+			}
+			fmt.Fprintf(stdout, "  • %-12s %s:%s\n", n, algo, dig)
 		}
 		return 0
 	}
@@ -87,7 +92,7 @@ func runTrust(args []string, storePath string, lookup pillars.LookupFunc, stdout
 		}
 		fmt.Fprintf(stdout, "✅ Pinned %s (%s)\n", res.Name, res.BinaryPath)
 		fmt.Fprintf(stdout, "   Module: %s\n", res.ModulePath)
-		fmt.Fprintf(stdout, "   SHA256: %s\n", res.SHA256)
+		fmt.Fprintf(stdout, "   SHA512: %s\n", res.SHA512)
 		fmt.Fprintf(stdout, "   Store:  %s\n", res.StorePath)
 		return 0
 
@@ -105,7 +110,7 @@ func runTrust(args []string, storePath string, lookup pillars.LookupFunc, stdout
 			fmt.Fprintf(stdout, "No pin found for %s.\n", filtered[1])
 			return 0
 		}
-		fmt.Fprintf(stdout, "Removed SHA-256 pin for %s.\n", filtered[1])
+		fmt.Fprintf(stdout, "Removed digest pin for %s.\n", filtered[1])
 		return 0
 
 	default:

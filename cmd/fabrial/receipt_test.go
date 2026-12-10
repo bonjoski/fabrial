@@ -3,9 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
+	"crypto/mldsa"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -20,13 +19,13 @@ import (
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
 
-func writeSignedTestReceipt(t *testing.T, worktree, sessionID, tool string, priv ed25519.PrivateKey) string {
+func writeSignedTestReceipt(t *testing.T, worktree, sessionID, tool string, priv *mldsa.PrivateKey) string {
 	t.Helper()
 	store, err := receipt.NewStore(worktree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := receipt.NewLocalEd25519Signer(sessionID, priv)
+	signer, err := receipt.NewLocalMLDSA87Signer(sessionID, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,13 +33,13 @@ func writeSignedTestReceipt(t *testing.T, worktree, sessionID, tool string, priv
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256([]byte("go.sum"))
+	sum := sha512.Sum512([]byte("go.sum"))
 	stmt := &receipt.Statement{
 		Type: receipt.StatementTypeV1,
 		Subject: []receipt.Subject{
 			{
 				Name:   "go.sum",
-				Digest: map[string]string{"sha256": hex.EncodeToString(sum[:])},
+				Digest: map[string]string{"sha512": hex.EncodeToString(sum[:])},
 			},
 		},
 		PredicateType: receipt.PredicateTypeV1,
@@ -79,18 +78,19 @@ func TestCLI_ReceiptVerifyAndJSON(t *testing.T) {
 	t.Setenv("FABRIAL_WORKTREE_ROOT", "")
 
 	worktree := t.TempDir()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	pub := priv.PublicKey()
+	pubB64 := base64.StdEncoding.EncodeToString(pub.Bytes())
 	sessionID := "sess_01CLITEST9999"
 
 	writtenPath := writeSignedTestReceipt(t, worktree, sessionID, "argus", priv)
 
-	// 1. Default human output <= 3 lines
+	// 1. Default human output <= 3 lines (including --cnsa2-strict flag)
 	var out, errBuf bytes.Buffer
-	code := runReceipt([]string{"verify", "--dir", worktree, "--session", sessionID, "--pubkey-b64", pubB64}, &out, &errBuf)
+	code := runReceipt([]string{"verify", "--dir", worktree, "--session", sessionID, "--pubkey-b64", pubB64, "--cnsa2-strict"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("verify exited %d, stderr: %s", code, errBuf.String())
 	}

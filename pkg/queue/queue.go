@@ -3,7 +3,7 @@ package queue
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -191,7 +191,7 @@ func (q *MicroVMQueue) tryAcquireFlockSlot(sessionID string) (int, *os.File, *os
 	}
 
 	// 1. Cross-process per-session quota check
-	sum := sha256.Sum256([]byte(sessionID))
+	sum := sha512.Sum512([]byte(sessionID))
 	sessPrefix := hex.EncodeToString(sum[:8])
 	var sessFile *os.File
 	for i := 0; i < q.perSessionLimit; i++ {

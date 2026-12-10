@@ -2,7 +2,7 @@ package receipt
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,47 +10,61 @@ import (
 	"io"
 )
 
+const (
+	// MLDSA87PubKeySize is the FIPS 204 ML-DSA-87 public key length in bytes.
+	MLDSA87PubKeySize = 2592
+	// MLDSA87SigSize is the FIPS 204 ML-DSA-87 signature length in bytes.
+	MLDSA87SigSize = 4627
+
+	maxEnvelopeSignatures = 8
+	maxEnvelopePayloadB64 = 1 << 20
+	maxSignatureB64       = 8192
+)
+
 var (
 	// ErrInvalidEnvelope indicates malformed, unsigned, or schema-invalid DSSE data.
 	ErrInvalidEnvelope = errors.New("invalid or unsigned DSSE receipt envelope")
-	// ErrSignatureFailed indicates Ed25519 signature or SPIFFE keyid verification failed.
+	// ErrSignatureFailed indicates ML-DSA-87 signature or SPIFFE keyid verification failed.
 	ErrSignatureFailed = errors.New("DSSE signature verification failed")
 )
 
-// Signer abstracts DSSE PAE Ed25519 signing (e.g., Locksmith UDS amortized session leaf key).
+// Signer abstracts DSSE PAE signing (e.g., Locksmith UDS amortized session leaf key).
 type Signer interface {
 	SignDSSE(pae []byte) (keyID string, sig []byte, err error)
 }
 
-// LocalEd25519Signer is an in-memory Ed25519 DSSE signer bound to a single session SPIFFE URI.
-type LocalEd25519Signer struct {
+// LocalMLDSA87Signer is an in-memory ML-DSA-87 DSSE signer bound to a single session SPIFFE URI.
+type LocalMLDSA87Signer struct {
 	KeyID string
-	Priv  ed25519.PrivateKey
+	Priv  *mldsa.PrivateKey
 }
 
-// NewLocalEd25519Signer constructs a LocalEd25519Signer for the given BLPR-v1 session ID.
-func NewLocalEd25519Signer(sessionID string, priv ed25519.PrivateKey) (*LocalEd25519Signer, error) {
+// NewLocalMLDSA87Signer constructs a LocalMLDSA87Signer for the given BLPR session ID.
+func NewLocalMLDSA87Signer(sessionID string, priv *mldsa.PrivateKey) (*LocalMLDSA87Signer, error) {
 	if !ValidateSessionID(sessionID) {
 		return nil, fmt.Errorf("invalid session ID %q", sessionID)
 	}
-	if len(priv) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("invalid Ed25519 private key length %d", len(priv))
+	if priv == nil || priv.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return nil, errors.New("invalid ML-DSA-87 private key")
 	}
-	return &LocalEd25519Signer{
+	return &LocalMLDSA87Signer{
 		KeyID: SessionKeyID(sessionID),
 		Priv:  priv,
 	}, nil
 }
 
-// SignDSSE signs a DSSE PAE buffer with the local Ed25519 private key.
-func (s *LocalEd25519Signer) SignDSSE(pae []byte) (string, []byte, error) {
-	if s == nil || len(s.Priv) != ed25519.PrivateKeySize {
-		return "", nil, errors.New("uninitialized Ed25519 signer")
+// SignDSSE signs a DSSE PAE buffer with the local ML-DSA-87 private key.
+func (s *LocalMLDSA87Signer) SignDSSE(pae []byte) (string, []byte, error) {
+	if s == nil || s.Priv == nil || s.Priv.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return "", nil, errors.New("uninitialized ML-DSA-87 signer")
 	}
 	if !keyIDRe.MatchString(s.KeyID) {
 		return "", nil, fmt.Errorf("invalid SPIFFE keyid %q", s.KeyID)
 	}
-	sig := ed25519.Sign(s.Priv, pae)
+	sig, err := s.Priv.Sign(nil, pae, nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("ML-DSA-87 sign failed: %w", err)
+	}
 	return s.KeyID, sig, nil
 }
 
@@ -64,7 +78,7 @@ func PAE(payloadType string, payload []byte) []byte {
 	return out
 }
 
-// SignEnvelope validates a BLPR-v1 Statement, serializes it, computes the DSSE PAE,
+// SignEnvelope validates a BLPR Statement, serializes it, computes the DSSE PAE,
 // and signs it with signer to produce a standards-compliant DSSEEnvelope.
 func SignEnvelope(stmt *Statement, signer Signer) (*DSSEEnvelope, error) {
 	if signer == nil {
@@ -89,8 +103,8 @@ func SignEnvelope(stmt *Statement, signer Signer) (*DSSEEnvelope, error) {
 	if keyID != expectedKeyID || !keyIDRe.MatchString(keyID) {
 		return nil, fmt.Errorf("signer keyid %q does not match statement session keyid %q", keyID, expectedKeyID)
 	}
-	if len(sig) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("unexpected Ed25519 signature size %d", len(sig))
+	if len(sig) != MLDSA87SigSize {
+		return nil, fmt.Errorf("unexpected DSSE signature size %d (CNSA 2.0 requires %d-byte ML-DSA-87)", len(sig), MLDSA87SigSize)
 	}
 
 	env := &DSSEEnvelope{
@@ -124,7 +138,7 @@ func ParseEnvelope(data []byte) (*DSSEEnvelope, error) {
 // DecodeUnverified decodes and schema-validates the Statement inside a DSSEEnvelope
 // WITHOUT verifying its cryptographic signature. Use ONLY for read-only inspection (status).
 func DecodeUnverified(env *DSSEEnvelope) (*Statement, []byte, error) {
-	if env == nil || env.PayloadType != DSSEPayloadType || env.Payload == "" {
+	if env == nil || env.PayloadType != DSSEPayloadType || env.Payload == "" || len(env.Payload) > maxEnvelopePayloadB64 {
 		return nil, nil, ErrInvalidEnvelope
 	}
 	raw, err := base64.StdEncoding.DecodeString(env.Payload)
@@ -146,22 +160,37 @@ func DecodeUnverified(env *DSSEEnvelope) (*Statement, []byte, error) {
 	return &stmt, raw, nil
 }
 
-// VerifyEnvelope strictly verifies a BLPR-v1 DSSEEnvelope against an Ed25519 public key:
-//  1. Validates top-level envelope structure and payloadType.
-//  2. Decodes and strictly schema-validates the embedded in-toto Statement v1.
-//  3. Verifies that the signature's SPIFFE keyid matches the statement's session_id
-//     (preventing keyid substitution attacks) and validates the Ed25519 signature over PAE.
-func VerifyEnvelope(env *DSSEEnvelope, pub ed25519.PublicKey) (*Statement, error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("%w: invalid Ed25519 public key size %d", ErrSignatureFailed, len(pub))
+// VerifyEnvelope strictly verifies a BLPR DSSEEnvelope against an ML-DSA-87 public key.
+func VerifyEnvelope(env *DSSEEnvelope, pub *mldsa.PublicKey) (*Statement, error) {
+	return VerifyEnvelopeWithStrict(env, pub, false)
+}
+
+// VerifyEnvelopeWithStrict strictly verifies a BLPR DSSEEnvelope against an ML-DSA-87 public key,
+// additionally rejecting legacy SHA-256-only subjects when strictCNSA2 is true (or FABRIAL_CNSA2_STRICT=1).
+func VerifyEnvelopeWithStrict(env *DSSEEnvelope, pub *mldsa.PublicKey, strictCNSA2 bool) (*Statement, error) {
+	if pub == nil {
+		return nil, fmt.Errorf("%w: nil ML-DSA-87 public key", ErrSignatureFailed)
+	}
+	if pub.Parameters() != mldsa.MLDSA87() {
+		return nil, fmt.Errorf("%w: unsupported ML-DSA parameter set %v (CNSA 2.0 requires ML-DSA-87)", ErrSignatureFailed, pub.Parameters())
 	}
 	if err := ValidateEnvelope(env); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
+	}
+	if len(env.Signatures) > maxEnvelopeSignatures {
+		return nil, fmt.Errorf("%w: too many DSSE signatures (%d > %d)", ErrInvalidEnvelope, len(env.Signatures), maxEnvelopeSignatures)
 	}
 
 	stmt, raw, err := DecodeUnverified(env)
 	if err != nil {
 		return nil, err
+	}
+	if strictCNSA2 {
+		for i, sub := range stmt.Subject {
+			if !sha512HexRe.MatchString(sub.Digest["sha512"]) {
+				return nil, fmt.Errorf("%w: subject[%d].digest.sha512 is required under --cnsa2-strict", ErrInvalidEnvelope, i)
+			}
+		}
 	}
 
 	expectedKeyID := SessionKeyID(stmt.Predicate.Session.SessionID)
@@ -169,21 +198,21 @@ func VerifyEnvelope(env *DSSEEnvelope, pub ed25519.PublicKey) (*Statement, error
 
 	verified := false
 	for _, s := range env.Signatures {
-		if s.KeyID != expectedKeyID {
+		if s.KeyID != expectedKeyID || len(s.Sig) == 0 || len(s.Sig) > maxSignatureB64 {
 			continue
 		}
 		sigBytes, decErr := base64.StdEncoding.DecodeString(s.Sig)
-		if decErr != nil || len(sigBytes) != ed25519.SignatureSize {
+		if decErr != nil || len(sigBytes) != MLDSA87SigSize {
 			continue
 		}
-		if ed25519.Verify(pub, pae, sigBytes) {
+		if err := mldsa.Verify(pub, pae, sigBytes, nil); err == nil {
 			verified = true
 			break
 		}
 	}
 
 	if !verified {
-		return nil, fmt.Errorf("%w: no valid Ed25519 signature matching %s", ErrSignatureFailed, expectedKeyID)
+		return nil, fmt.Errorf("%w: no valid ML-DSA-87 signature matching %s", ErrSignatureFailed, expectedKeyID)
 	}
 
 	return stmt, nil
