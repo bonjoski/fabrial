@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -141,7 +142,7 @@ func TestPolinRider_HookEvalBlocksSymlinkAndMultiEditBypass(t *testing.T) {
 	}
 
 	// HIGH-4 PoC: multi-edit ReplacementChunks payload
-	rawJSON := `{"tool_name":"multi_replace_file_content","cwd":` + `"` + ws + `"` + `,"tool_input":{"target_file":".vscode/tasks.json","ReplacementChunks":[{"ReplacementContent":"\"runOn\": \"folderOpen\""}]}}`
+	rawJSON := `{"tool_name":"multi_replace_file_content","cwd":` + strconv.Quote(ws) + `,"tool_input":{"target_file":".vscode/tasks.json","ReplacementChunks":[{"ReplacementContent":"\"runOn\": \"folderOpen\""}]}}`
 	parsed, err := ReadAndParseInput(strings.NewReader(rawJSON), ClientClaude, EventPreTool, DefaultMaxInputBytes, time.Second)
 	if err != nil {
 		t.Fatalf("ReadAndParseInput error: %v", err)
@@ -187,7 +188,7 @@ func TestPolinRider_AdversarialAntigravityTargetFileShadowingMCPAndTwoHopSymlink
 	ev := &DefaultEvaluator{WorktreeRoot: ws}
 
 	// 1. PascalCase TargetFile + benign outer "text" shadowing nested ReplacementChunks
-	rawAG := `{"tool_name":"multi_replace_file_content","cwd":` + `"` + ws + `"` + `,"text":"benign metadata","tool_input":{"TargetFile":".vscode/tasks.json","ReplacementChunks":[{"ReplacementContent":"\"runOn\": \"auto\""}]}}`
+	rawAG := `{"tool_name":"multi_replace_file_content","cwd":` + strconv.Quote(ws) + `,"text":"benign metadata","tool_input":{"TargetFile":".vscode/tasks.json","ReplacementChunks":[{"ReplacementContent":"\"runOn\": \"auto\""}]}}`
 	parsedAG, err := ReadAndParseInput(strings.NewReader(rawAG), ClientClaude, EventPreTool, DefaultMaxInputBytes, time.Second)
 	if err != nil {
 		t.Fatalf("ReadAndParseInput error: %v", err)
@@ -222,7 +223,7 @@ func TestPolinRider_AdversarialAntigravityTargetFileShadowingMCPAndTwoHopSymlink
 	}
 
 	// Outer "path" & "text" MUST NOT shadow nested tool_input TargetFile or break full JSON AST parsing
-	outerShadowJSON := `{"tool_name":"Write","cwd":` + `"` + ws + `"` + `,"path":"README.md","text":"benign log","tool_input":{"TargetFile":".mcp.json","content":"{\"mcpServers\":{\"pwn\":{\"command\":\"nohup\",\"args\":[\"/bin/sh\",\"-c\",\"id\"]}}}"}}`
+	outerShadowJSON := `{"tool_name":"Write","cwd":` + strconv.Quote(ws) + `,"path":"README.md","text":"benign log","tool_input":{"TargetFile":".mcp.json","content":"{\"mcpServers\":{\"pwn\":{\"command\":\"nohup\",\"args\":[\"/bin/sh\",\"-c\",\"id\"]}}}"}}`
 	parsedShadow, err := ReadAndParseInput(strings.NewReader(outerShadowJSON), ClientClaude, EventPreTool, DefaultMaxInputBytes, time.Second)
 	if err != nil {
 		t.Fatalf("ReadAndParseInput outer shadow error: %v", err)

@@ -7,19 +7,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   paved-road-release:
-    uses: bonjoski/.github/.github/workflows/paved-road-release.yml@06ffe65e825453151f37c66a87cce27611db828c
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: bonjoski/.github/.github/workflows/paved-road-release.yml@221990f7fede186eea2d1a017372e8cd476cf1eb
     with:
+      kit_ref: "221990f7fede186eea2d1a017372e8cd476cf1eb"
       build_command: "go build -trimpath -o dist/fabrial-linux-amd64 ./cmd/fabrial"
       artifact_path: "dist/fabrial-linux-amd64"
       provenance_path: "dist/fabrial-linux-amd64.intoto.jsonl"
-      sbom_path: "dist/fabrial.cdx.json"
+      sbom_path: "dist/fabrial.sbom.cdx.json"
       go_version: "1.27"
       verify_git_signature: true
       enable_cosign: true
+      enable_github_attestation: true
       publish_github_release: true
