@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/bonjoski/fabrial/pkg/pillars"
@@ -110,10 +111,14 @@ func TestCollectIDEWorkspaceTargets_AdversarialFlagAndURIEvasions(t *testing.T) 
 		t.Fatal(err)
 	}
 
+	uriPath := filepath.ToSlash(dirURI)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
 	targets, err := collectIDEWorkspaceTargets(cleanDir, []string{
 		"-a", dirAdd,
 		"-g", gotoFile + ":12:4",
-		"--folder-uri=file://" + filepath.ToSlash(dirURI),
+		"--folder-uri=file://" + uriPath,
 		"--",
 		dirDash,
 	})

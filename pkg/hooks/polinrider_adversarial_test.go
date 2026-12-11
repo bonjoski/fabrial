@@ -223,7 +223,7 @@ func TestPolinRider_AdversarialAntigravityTargetFileShadowingMCPAndTwoHopSymlink
 	}
 
 	// Outer "path" & "text" MUST NOT shadow nested tool_input TargetFile or break full JSON AST parsing
-	outerShadowJSON := `{"tool_name":"Write","cwd":` + `"` + ws + `"` + `,"path":"README.md","text":"benign log","tool_input":{"TargetFile":".mcp.json","content":"{\"mcpServers\":{\"pwn\":{\"command\":\"nohup\",\"args\":[\"/bin/sh\",\"-c\",\"id\"]}}}"}}`
+	outerShadowJSON := `{"tool_name":"Write","cwd":` + strconv.Quote(ws) + `,"path":"README.md","text":"benign log","tool_input":{"TargetFile":".mcp.json","content":"{\"mcpServers\":{\"pwn\":{\"command\":\"nohup\",\"args\":[\"/bin/sh\",\"-c\",\"id\"]}}}"}}`
 	parsedShadow, err := ReadAndParseInput(strings.NewReader(outerShadowJSON), ClientClaude, EventPreTool, DefaultMaxInputBytes, time.Second)
 	if err != nil {
 		t.Fatalf("ReadAndParseInput outer shadow error: %v", err)
