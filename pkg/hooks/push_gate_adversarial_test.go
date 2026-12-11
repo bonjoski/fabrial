@@ -314,7 +314,7 @@ func TestPushGateGitPushCatchesCommittedUnpushedSecretWithDashCAndSubdir(t *test
 	decDashC, err := evDashC.Evaluate(context.Background(), &NormalizedHookInput{
 		Client:  ClientClaude,
 		Event:   EventPreTool,
-		Command: "git -C " + repoDir + " push origin main",
+		Command: "git -C " + filepath.ToSlash(repoDir) + " push origin main",
 		CWD:     unrelatedDir,
 	})
 	if err != nil {
@@ -775,7 +775,7 @@ func TestPushGateRound3DeltaFixes(t *testing.T) {
 		decBare, err := evParent.Evaluate(context.Background(), &NormalizedHookInput{
 			Client:  ClientClaude,
 			Event:   EventPreTool,
-			Command: "git -C " + bareRepo + " push origin main",
+			Command: "git -C " + filepath.ToSlash(bareRepo) + " push origin main",
 			CWD:     parentDir,
 		})
 		if err != nil || decBare.Allow || decBare.Code != "FABRIAL_PUSH_GATE_SECRET_DETECTED" {
