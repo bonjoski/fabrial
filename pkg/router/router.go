@@ -22,6 +22,7 @@ import (
 	"github.com/bonjoski/fabrial/pkg/policy"
 	"github.com/bonjoski/fabrial/pkg/procident"
 	"github.com/bonjoski/fabrial/pkg/queue"
+	"github.com/bonjoski/fabrial/pkg/ux"
 )
 
 var (
@@ -118,23 +119,34 @@ func ParseArgs(args []string) (*ExecutionOptions, []string, error) {
 			}
 
 			// Value-bearing flags that may be passed as "--flag value"
-			if arg == "--profile" || arg == "-profile" ||
-				arg == "--tier" || arg == "-tier" ||
-				arg == "--policy" || arg == "-policy" || arg == "-c" ||
-				arg == "--lease-secret" || arg == "-lease-secret" ||
-				arg == "--session-ticket" || arg == "-session-ticket" ||
-				arg == "--subagent-task" || arg == "-subagent-task" {
+			if KnownExecFlagValueBearing(arg) {
 				flagArgs = append(flagArgs, arg)
-				if i+1 < len(args) {
+				if i+1 < len(args) && args[i+1] != "--" && !strings.HasPrefix(args[i+1], "-") {
 					flagArgs = append(flagArgs, args[i+1])
 					i += 2
 					continue
 				}
+				i++
+				continue
 			}
 
 			flagArgs = append(flagArgs, arg)
 			i++
 		}
+	}
+
+	requireFlagValue := func(flagTok string, idx int) (string, error) {
+		if idx+1 >= len(flagArgs) || flagArgs[idx+1] == "" || flagArgs[idx+1] == "--" || strings.HasPrefix(flagArgs[idx+1], "-") {
+			return "", &ux.FixForwardError{
+				Tool:           "fabrial",
+				Code:           "FABRIAL_MISSING_FLAG_VALUE",
+				Summary:        fmt.Sprintf("Missing value for %s", ux.SanitizeSingleLine(flagTok)),
+				RemediationCmd: "fabrial --help",
+				WhyOneLiner:    "Value-bearing execution flags require an explicit non-flag argument.",
+				ExitCode:       2,
+			}
+		}
+		return flagArgs[idx+1], nil
 	}
 
 	// Parse extracted flagArgs
@@ -146,18 +158,19 @@ func ParseArgs(args []string) (*ExecutionOptions, []string, error) {
 			opts.TierOverride = policy.Tier2
 
 		case arg == "--tier" || arg == "-tier":
-			if i+1 >= len(flagArgs) {
-				return nil, nil, fmt.Errorf("missing argument for %s", arg)
+			val, err := requireFlagValue(arg, i)
+			if err != nil {
+				return nil, nil, err
 			}
 			i++
-			t, err := policy.ParseTier(flagArgs[i])
+			t, err := policy.ParseTier(val)
 			if err != nil {
 				return nil, nil, err
 			}
 			opts.TierOverride = t
 
-		case strings.HasPrefix(arg, "--tier="):
-			val := strings.TrimPrefix(arg, "--tier=")
+		case strings.HasPrefix(arg, "--tier=") || strings.HasPrefix(arg, "-tier="):
+			val := arg[strings.IndexByte(arg, '=')+1:]
 			t, err := policy.ParseTier(val)
 			if err != nil {
 				return nil, nil, err
@@ -165,54 +178,81 @@ func ParseArgs(args []string) (*ExecutionOptions, []string, error) {
 			opts.TierOverride = t
 
 		case arg == "--profile" || arg == "-profile":
-			if i+1 >= len(flagArgs) {
-				return nil, nil, fmt.Errorf("missing argument for %s", arg)
+			val, err := requireFlagValue(arg, i)
+			if err != nil {
+				return nil, nil, err
 			}
 			i++
-			opts.Profile = flagArgs[i]
+			opts.Profile = val
 
-		case strings.HasPrefix(arg, "--profile="):
-			opts.Profile = strings.TrimPrefix(arg, "--profile=")
+		case strings.HasPrefix(arg, "--profile=") || strings.HasPrefix(arg, "-profile="):
+			val := arg[strings.IndexByte(arg, '=')+1:]
+			if strings.TrimSpace(val) == "" {
+				return nil, nil, &ux.FixForwardError{
+					Tool:           "fabrial",
+					Code:           "FABRIAL_MISSING_FLAG_VALUE",
+					Summary:        "Empty value for --profile",
+					RemediationCmd: "fabrial --help",
+					WhyOneLiner:    "Specify a non-empty execution profile name (e.g., --profile agent).",
+					ExitCode:       2,
+				}
+			}
+			opts.Profile = val
 
 		case arg == "--policy" || arg == "-policy" || arg == "-c":
-			if i+1 >= len(flagArgs) {
-				return nil, nil, fmt.Errorf("missing argument for %s", arg)
+			val, err := requireFlagValue(arg, i)
+			if err != nil {
+				return nil, nil, err
 			}
 			i++
-			opts.PolicyPath = flagArgs[i]
+			opts.PolicyPath = val
 
-		case strings.HasPrefix(arg, "--policy="):
-			opts.PolicyPath = strings.TrimPrefix(arg, "--policy=")
+		case strings.HasPrefix(arg, "--policy=") || strings.HasPrefix(arg, "-policy=") || strings.HasPrefix(arg, "-c="):
+			val := arg[strings.IndexByte(arg, '=')+1:]
+			if strings.TrimSpace(val) == "" {
+				return nil, nil, &ux.FixForwardError{
+					Tool:           "fabrial",
+					Code:           "FABRIAL_MISSING_FLAG_VALUE",
+					Summary:        "Empty value for --policy",
+					RemediationCmd: "fabrial --help",
+					WhyOneLiner:    "Provide a path to fabrial.yaml after --policy.",
+					ExitCode:       2,
+				}
+			}
+			opts.PolicyPath = val
 
 		case arg == "--lease-secret" || arg == "-lease-secret":
-			if i+1 >= len(flagArgs) {
-				return nil, nil, fmt.Errorf("missing argument for %s", arg)
+			val, err := requireFlagValue(arg, i)
+			if err != nil {
+				return nil, nil, err
 			}
 			i++
-			opts.LeaseSecrets = flagArgs[i]
+			opts.LeaseSecrets = val
 
-		case strings.HasPrefix(arg, "--lease-secret="):
-			opts.LeaseSecrets = strings.TrimPrefix(arg, "--lease-secret=")
+		case strings.HasPrefix(arg, "--lease-secret=") || strings.HasPrefix(arg, "-lease-secret="):
+			opts.LeaseSecrets = arg[strings.IndexByte(arg, '=')+1:]
 
 		case arg == "--session-ticket" || arg == "-session-ticket":
-			if i+1 >= len(flagArgs) {
-				return nil, nil, fmt.Errorf("missing argument for %s", arg)
+			val, err := requireFlagValue(arg, i)
+			if err != nil {
+				return nil, nil, err
 			}
 			i++
-			opts.SessionTicket = flagArgs[i]
+			opts.SessionTicket = val
 
-		case strings.HasPrefix(arg, "--session-ticket="):
-			opts.SessionTicket = strings.TrimPrefix(arg, "--session-ticket=")
+		case strings.HasPrefix(arg, "--session-ticket=") || strings.HasPrefix(arg, "-session-ticket="):
+			opts.SessionTicket = arg[strings.IndexByte(arg, '=')+1:]
 
 		case arg == "--subagent-task" || arg == "-subagent-task":
-			if i+1 >= len(flagArgs) {
-				return nil, nil, fmt.Errorf("missing argument for %s", arg)
+			val, err := requireFlagValue(arg, i)
+			if err != nil {
+				return nil, nil, err
 			}
 			i++
-			opts.SubagentTask = flagArgs[i]
+			opts.SubagentTask = val
 
-		case strings.HasPrefix(arg, "--subagent-task="):
-			opts.SubagentTask = strings.TrimPrefix(arg, "--subagent-task=")
+		case strings.HasPrefix(arg, "--subagent-task=") || strings.HasPrefix(arg, "-subagent-task="):
+			opts.SubagentTask = arg[strings.IndexByte(arg, '=')+1:]
 
 		case arg == "--airgap" || arg == "-airgap":
 			opts.Airgap = true
@@ -228,11 +268,32 @@ func ParseArgs(args []string) (*ExecutionOptions, []string, error) {
 
 		case arg == "--dry-run" || arg == "-dry-run":
 			opts.DryRun = true
+
+		case arg == "--json" || arg == "-json" ||
+			arg == "--json=true" || arg == "-json=true" || arg == "--json=1" || arg == "-json=1" ||
+			arg == "--json=false" || arg == "-json=false" || arg == "--json=0" || arg == "-json=0":
+			// Handled at CLI rendering layer for structured errors/dry-run output.
+
+		case arg == "--why" || arg == "-why" || arg == "--why=true" || arg == "-why=true" || arg == "--why=false" || arg == "-why=false":
+			// Handled at CLI rendering layer for progressive-disclosure errors.
+
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return nil, nil, NewUnknownFlagError("fabrial run", arg, "fabrial --help", knownExecFlagNames)
+			}
+			return nil, nil, fmt.Errorf("unexpected argument before command: %s", arg)
 		}
 	}
 
 	if opts.Airgap && opts.Net {
-		return nil, nil, errors.New("conflicting execution flags: --airgap and --net are mutually exclusive")
+		return nil, nil, &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_CONFLICTING_FLAGS",
+			Summary:        "Conflicting security flags: --airgap and --net are mutually exclusive",
+			RemediationCmd: "fabrial run --airgap -- <command>  # or omit --airgap when --net is required",
+			WhyOneLiner:    "Fabrial refuses ambiguous network isolation flags fail-closed.",
+			ExitCode:       2,
+		}
 	}
 
 	if opts.LeaseSecrets != "" {
@@ -242,6 +303,169 @@ func ParseArgs(args []string) (*ExecutionOptions, []string, error) {
 	}
 
 	return opts, cmdArgs, nil
+}
+
+// knownExecFlagNames is the canonical list of flags accepted by `fabrial run`/`exec`.
+var knownExecFlagNames = []string{
+	"--profile",
+	"--tier",
+	"--microvm",
+	"--policy",
+	"-c",
+	"--lease-secret",
+	"--session-ticket",
+	"--subagent-task",
+	"--airgap",
+	"--net",
+	"--no-attestation",
+	"--quiet",
+	"-q",
+	"--dry-run",
+	"--json",
+	"--why",
+}
+
+// KnownExecFlagValueBearing reports whether a leading exec flag consumes the following token.
+func KnownExecFlagValueBearing(arg string) bool {
+	switch arg {
+	case "--profile", "-profile",
+		"--tier", "-tier",
+		"--policy", "-policy", "-c",
+		"--lease-secret", "-lease-secret",
+		"--session-ticket", "-session-ticket",
+		"--subagent-task", "-subagent-task":
+		return true
+	}
+	return false
+}
+
+// IsKnownExecFlag reports whether arg (with optional =value) is a recognized `fabrial run` flag.
+func IsKnownExecFlag(arg string) bool {
+	name := arg
+	if eq := strings.IndexByte(arg, '='); eq != -1 {
+		name = arg[:eq]
+	}
+	switch name {
+	case "--profile", "-profile",
+		"--tier", "-tier",
+		"--microvm", "-microvm",
+		"--policy", "-policy", "-c",
+		"--lease-secret", "-lease-secret",
+		"--session-ticket", "-session-ticket",
+		"--subagent-task", "-subagent-task",
+		"--airgap", "-airgap",
+		"--net", "-net",
+		"--no-attestation", "-no-attestation",
+		"--quiet", "-quiet", "-q",
+		"--dry-run", "-dry-run",
+		"--json", "-json",
+		"--why", "-why":
+		return true
+	}
+	return false
+}
+
+// FindUnknownLeadingExecFlag scans leading flag tokens before "--" or the first non-flag token
+// and returns the first unrecognized flag, or "" if all leading flags are valid.
+func FindUnknownLeadingExecFlag(args []string) string {
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+			return ""
+		}
+		if !IsKnownExecFlag(arg) {
+			return arg
+		}
+		if !strings.Contains(arg, "=") && KnownExecFlagValueBearing(arg) {
+			if i+1 >= len(args) || args[i+1] == "--" || strings.HasPrefix(args[i+1], "-") {
+				// Let ParseArgs report FABRIAL_MISSING_FLAG_VALUE instead of swallowing "--" or a flag.
+				return ""
+			}
+			i += 2
+			continue
+		}
+		i++
+	}
+	return ""
+}
+
+// NewUnknownFlagError builds a UB-CLI-v2 FixForwardError (exit 2) with a closest-match suggestion.
+func NewUnknownFlagError(cmdName, badFlag, remediationCmd string, candidates []string) *ux.FixForwardError {
+	cleanFlag := ux.SanitizeSingleLine(badFlag)
+	suggestion := closestFlagMatch(cleanFlag, candidates)
+	summary := fmt.Sprintf("unknown flag %s for %s", cleanFlag, cmdName)
+	if suggestion != "" {
+		summary = fmt.Sprintf("unknown flag %s for %s (did you mean %s?)", cleanFlag, cmdName, suggestion)
+	}
+	if remediationCmd == "" {
+		remediationCmd = "fabrial --help"
+	}
+	return &ux.FixForwardError{
+		Tool:           "fabrial",
+		Code:           "FABRIAL_UNKNOWN_FLAG",
+		Summary:        summary,
+		RemediationCmd: remediationCmd,
+		WhyOneLiner:    fmt.Sprintf("Run `%s` to see all supported commands and flags.", remediationCmd),
+		ExitCode:       2,
+	}
+}
+
+func closestFlagMatch(input string, candidates []string) string {
+	normIn := strings.TrimLeft(strings.ToLower(strings.TrimSpace(input)), "-")
+	if eq := strings.IndexByte(normIn, '='); eq != -1 {
+		normIn = normIn[:eq]
+	}
+	if normIn == "" {
+		return ""
+	}
+	best := ""
+	bestDist := 4 // require distance <= 3
+	for _, cand := range candidates {
+		normC := strings.TrimLeft(strings.ToLower(cand), "-")
+		d := levenshteinDistance(normIn, normC)
+		if d < bestDist {
+			bestDist = d
+			best = cand
+		}
+	}
+	return best
+}
+
+func levenshteinDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			del := prev[j] + 1
+			ins := curr[j-1] + 1
+			sub := prev[j-1] + cost
+			m := del
+			if ins < m {
+				m = ins
+			}
+			if sub < m {
+				m = sub
+			}
+			curr[j] = m
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }
 
 var dangerousEnvVars = map[string]bool{

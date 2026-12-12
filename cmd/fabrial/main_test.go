@@ -410,3 +410,134 @@ func TestFabrial_DoctorAirgap(t *testing.T) {
 		}
 	})
 }
+
+func TestFabrial_RootUnknownFlagAndConflicts(t *testing.T) {
+	t.Run("RootUnknownFlag_Exit2_Suggestion", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		handled, code := dispatchRootPrecheck([]string{"--airgp"}, &stdout, &stderr)
+		if !handled || code != 2 {
+			t.Fatalf("expected handled=true exit=2, got handled=%v code=%d (stderr=%q)", handled, code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout, got %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "--airgap") {
+			t.Fatalf("expected closest-match suggestion --airgap, got:\n%s", stderr.String())
+		}
+		if strings.Contains(stderr.String(), "re-run with --why") {
+			t.Fatalf("usage error should not emit unworkable --why hint:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("RootUnknownFlag_JSON_And_Env", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		handled, code := dispatchRootPrecheck([]string{"--bogus-flag-probe", "--json"}, &stdout, &stderr)
+		if !handled || code != 2 {
+			t.Fatalf("expected handled=true exit=2, got handled=%v code=%d", handled, code)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected empty stdout, got %q", stdout.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stderr.Bytes(), &payload); err != nil {
+			t.Fatalf("expected FixForwardError JSON on stderr: %v (raw=%q)", err, stderr.String())
+		}
+		if payload["code"] != "FABRIAL_UNKNOWN_FLAG" || payload["exit_code"] != float64(2) {
+			t.Fatalf("unexpected FixForwardError JSON: %+v", payload)
+		}
+	})
+
+	t.Run("RunExec_ConflictingAirgapNet_Exit2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runExec([]string{"--airgap", "--net", "--json", "--", "echo", "hi"}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("expected exit 2 on --airgap --net conflict, got %d (stderr=%q)", code, stderr.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stderr.Bytes(), &payload); err != nil {
+			t.Fatalf("expected FixForwardError JSON: %v (raw=%q)", err, stderr.String())
+		}
+		if payload["code"] != "FABRIAL_CONFLICTING_FLAGS" {
+			t.Fatalf("unexpected code: %+v", payload)
+		}
+	})
+
+	t.Run("DoctorStrict_FailsClosedOnDegraded", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
+		defer restore()
+
+		var stdout, stderr bytes.Buffer
+		code := runDoctor([]string{"--strict", "--json"}, t.TempDir(), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on doctor --strict with offline pillars, got %d (stderr=%q)", code, stderr.String())
+		}
+		var report []doctor.PillarHealth
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("invalid doctor JSON: %v", err)
+		}
+		hasRem := false
+		for _, p := range report {
+			if p.RemediationCmd != "" {
+				hasRem = true
+				break
+			}
+		}
+		if !hasRem {
+			t.Fatalf("expected non-empty remediation_cmd on degraded/offline pillars")
+		}
+		var ffe map[string]any
+		if err := json.Unmarshal(stderr.Bytes(), &ffe); err != nil {
+			t.Fatalf("expected FixForwardError JSON on stderr for --strict: %v (raw=%q)", err, stderr.String())
+		}
+		if ffe["code"] != "FABRIAL_DOCTOR_STRICT_DEGRADED" {
+			t.Fatalf("unexpected strict error code: %+v", ffe)
+		}
+	})
+
+	t.Run("DoctorUnknownFlag_Exit2_And_HelpExit0", func(t *testing.T) {
+		var helpOut, helpErr bytes.Buffer
+		if code := runDoctor([]string{"--help"}, t.TempDir(), &helpOut, &helpErr); code != 0 || !strings.Contains(helpOut.String(), "--strict") || helpErr.Len() != 0 {
+			t.Fatalf("doctor --help failed: code=%d stdout=%q stderr=%q", code, helpOut.String(), helpErr.String())
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runDoctor([]string{"--bogus-flag", "--json"}, t.TempDir(), &stdout, &stderr); code != 2 || stdout.Len() != 0 {
+			t.Fatalf("doctor --bogus-flag failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("Round2Adversarial_FlagValueSmugglingAndFixStrict", func(t *testing.T) {
+		// 1. --profile --airgap --net must NOT swallow --airgap as profile value
+		if _, _, err := router.ParseArgs([]string{"--profile", "--airgap", "--net", "--", "echo", "hi"}); err == nil {
+			t.Fatal("FAIL-OPEN: --profile consumed --airgap as value")
+		}
+		// 2. --profile at EOF must NOT self-duplicate
+		if _, _, err := router.ParseArgs([]string{"--profile"}); err == nil {
+			t.Fatal("FAIL-OPEN: --profile at EOF succeeded")
+		}
+		// 3. doctor --dir --strict must reject --strict as dir value (exit 2)
+		var out, errBuf bytes.Buffer
+		if code := runDoctor([]string{"--dir", "--strict", "--json"}, t.TempDir(), &out, &errBuf); code != 2 {
+			t.Fatalf("FAIL-OPEN: doctor --dir --strict exited %d, want 2 (stderr=%q)", code, errBuf.String())
+		}
+		// 4. doctor --fix --strict must fail closed (exit 1) when pillars remain offline
+		t.Setenv("HOME", t.TempDir())
+		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
+		defer restore()
+		out.Reset()
+		errBuf.Reset()
+		if code := runDoctor([]string{"--fix", "--strict", "--json"}, t.TempDir(), &out, &errBuf); code != 1 {
+			t.Fatalf("FAIL-OPEN: doctor --fix --strict exited %d, want 1 (stderr=%q)", code, errBuf.String())
+		}
+		// 5. Insecure daemon socket is DEGRADED, NOT NEEDS_DAEMON_START
+		insecure := []doctor.PillarHealth{{
+			Pillar:     doctor.PillarAegisbox,
+			Status:     doctor.StatusDegraded,
+			Details:    "Insecure daemon socket at /tmp/x (world-writable)",
+			BinaryPath: "/opt/homebrew/bin/aegisbox",
+		}}
+		if got := doctor.ComputeOverallStatus(insecure); got != doctor.OverallDegraded {
+			t.Fatalf("expected DEGRADED for insecure socket, got %s", got)
+		}
+	})
+}

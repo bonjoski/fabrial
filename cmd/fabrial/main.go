@@ -43,6 +43,10 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 
+	if handled, code := dispatchRootPrecheck(os.Args[1:], os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
+
 	switch cmd {
 	case "help", "-h", "--help":
 		printUsage()
@@ -126,9 +130,92 @@ func main() {
 		handleTop(args)
 
 	default:
-		// Direct shorthand: if first arg is a flag or executable, run it
+		// Direct shorthand: valid exec flags or executable, run it
 		handleExec(os.Args[1:])
 	}
+}
+
+func argsWantJSON(args []string) bool {
+	want := strings.EqualFold(strings.TrimSpace(os.Getenv("FABRIAL_OUTPUT")), "json")
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		switch a {
+		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1":
+			want = true
+		case "--json=false", "-json=false", "--json=0", "-json=0":
+			want = false
+		}
+	}
+	return want
+}
+
+func execFlagSlice(args []string) []string {
+	for i := 0; i < len(args); {
+		a := args[i]
+		if a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
+			return args[:i]
+		}
+		if !strings.Contains(a, "=") && router.KnownExecFlagValueBearing(a) {
+			if i+1 < len(args) && args[i+1] != "--" && !strings.HasPrefix(args[i+1], "-") {
+				i += 2
+				continue
+			}
+		}
+		i++
+	}
+	return args
+}
+
+func argsWantWhy(args []string) bool {
+	want := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		switch a {
+		case "--why", "-why", "--why=true", "-why=true":
+			want = true
+		case "--why=false", "-why=false":
+			want = false
+		}
+	}
+	return want
+}
+
+var knownRootFlags = []string{
+	"--help", "-h", "--version", "-v",
+	"--profile", "--tier", "--microvm", "--policy", "-c",
+	"--lease-secret", "--session-ticket", "--subagent-task",
+	"--airgap", "--net", "--no-attestation", "--quiet", "-q",
+	"--dry-run", "--json", "--why",
+}
+
+// dispatchRootPrecheck intercepts unknown leading flags before `fabrial run` shorthand
+// fallthrough so mistyped flags fail closed (exit 2) with UB-CLI-v2 FixForwardError.
+func dispatchRootPrecheck(args []string, stdout, stderr io.Writer) (bool, int) {
+	if len(args) == 0 {
+		return false, 0
+	}
+	first := args[0]
+	switch first {
+	case "help", "-h", "--help", "version", "-v", "--version",
+		"session", "queue", "launch", "auth", "register", "login",
+		"policy", "sync", "exec", "run", "doctor", "status", "fix",
+		"daemon", "init", "hook", "receipt", "check", "explain",
+		"integrate", "trust", "circuit-breaker", "breaker", "serve", "top":
+		return false, 0
+	}
+	if strings.HasPrefix(first, "-") && first != "-" && first != "--" {
+		if badFlag := router.FindUnknownLeadingExecFlag(args); badFlag != "" {
+			flagPart := execFlagSlice(args)
+			ffe := router.NewUnknownFlagError("fabrial", badFlag, "fabrial --help", knownRootFlags)
+			_ = ffe.Render(stderr, argsWantJSON(flagPart), argsWantWhy(flagPart))
+			return true, 2
+		}
+	}
+	return false, 0
 }
 
 func printUsage() {
@@ -147,7 +234,7 @@ Usage:
   fabrial queue [status]
   fabrial exec [flags] [--] <command> [args...]
   fabrial run [flags] [--] <command> [args...]
-  fabrial doctor [--airgap] [--json] [--fix]
+  fabrial doctor [--strict] [--airgap] [--json] [--why] [--fix] [--dir <path>]
   fabrial fix [pillar] [--json]
   fabrial daemon [status|start|stop|restart]
   fabrial serve [--socket <path>] [--port <port>]
@@ -238,24 +325,46 @@ func handleExec(args []string) {
 }
 
 func runExec(args []string, stdout, stderr io.Writer) int {
+	flagPart := execFlagSlice(args)
+	asJSON := argsWantJSON(flagPart)
+	showWhy := argsWantWhy(flagPart)
+
 	opts, cmdArgs, err := router.ParseArgs(args)
 	if err != nil {
-		fmt.Fprintf(stderr, "fabrial: invalid arguments: %v\n", err)
-		return 1
+		if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
+			return code
+		}
+		ffe := &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_INVALID_ARGS",
+			Summary:        fmt.Sprintf("Invalid arguments: %v", err),
+			RemediationCmd: "fabrial --help",
+			WhyOneLiner:    "Verify flag syntax and values before executing commands through Fabrial.",
+			ExitCode:       2,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return 2
 	}
 	opts.Stdout = stdout
 	opts.Stderr = stderr
 
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(stderr, "fabrial: no command specified for execution")
-		fmt.Fprintln(stderr, "Usage: fabrial run [flags] [--] <command> [args...]")
-		return 1
+		ffe := &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_MISSING_COMMAND",
+			Summary:        "No command specified for execution",
+			RemediationCmd: "fabrial run [flags] [--] <command> [args...]",
+			WhyOneLiner:    "Pass a target command after `--` or directly after Fabrial execution flags.",
+			ExitCode:       2,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return 2
 	}
 
 	ctx := context.Background()
 	decision, err := router.Route(opts, cmdArgs)
 	if err != nil {
-		if code, ok := renderFixForwardIfPresent(err, stderr, false, false); ok {
+		if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
 			return code
 		}
 		fmt.Fprintf(stderr, "fabrial: routing error: %v\n", err)
@@ -264,7 +373,7 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 
 	exitCode, err := router.Execute(ctx, decision)
 	if err != nil {
-		if code, ok := renderFixForwardIfPresent(err, stderr, false, false); ok {
+		if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
 			return code
 		}
 		fmt.Fprintf(stderr, "fabrial: execution error: %v\n", err)
@@ -282,35 +391,87 @@ func handleDoctor(args []string) {
 }
 
 func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
-	asJSON := false
-	showWhy := false
+	asJSON := argsWantJSON(args)
+	showWhy := argsWantWhy(args)
 	doFix := false
 	doAirgap := false
+	strictEnv := strings.TrimSpace(os.Getenv("FABRIAL_DOCTOR_STRICT"))
+	strictMode := strictEnv == "1" || strings.EqualFold(strictEnv, "true")
 	projectDir := defaultDir
 	if projectDir == "" {
 		projectDir = "."
 	}
+	knownDoctorFlags := []string{"--strict", "--airgap", "--json", "--why", "--fix", "--dir", "-d", "--help", "-h"}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch a {
-		case "--json":
+		case "-h", "--help", "help":
+			fmt.Fprintln(stdout, "Usage: fabrial doctor [--strict] [--airgap] [--json] [--why] [--fix] [--dir <path>]")
+			fmt.Fprintln(stdout, "\nProbe health and provenance of all 7 sovereign public security pillars.")
+			fmt.Fprintln(stdout, "  --strict        Fail closed (exit 1) if any pillar is DEGRADED or OFFLINE (also FABRIAL_DOCTOR_STRICT=1)")
+			fmt.Fprintln(stdout, "  --airgap        Run offline air-gap hermeticity audit")
+			fmt.Fprintln(stdout, "  --json          Emit structured JSON report")
+			fmt.Fprintln(stdout, "  --why           Include progressive-disclosure diagnostics on errors")
+			fmt.Fprintln(stdout, "  --fix           Automatically remediate degraded components")
+			fmt.Fprintln(stdout, "  --dir, -d <dir> Workspace directory to evaluate fabrial.yaml pins")
+			return 0
+		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1":
 			asJSON = true
-		case "--why":
+		case "--json=false", "-json=false", "--json=0", "-json=0":
+			asJSON = false
+		case "--why", "-why", "--why=true", "-why=true":
 			showWhy = true
+		case "--why=false", "-why=false":
+			showWhy = false
 		case "--fix", "fix":
 			doFix = true
 		case "--airgap", "-airgap":
 			doAirgap = true
+		case "--strict", "-strict":
+			strictMode = true
 		case "--dir", "-d":
-			if i+1 < len(args) {
-				projectDir = args[i+1]
-				i++
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "-") {
+				ffe := &ux.FixForwardError{
+					Tool:           "fabrial",
+					Code:           "FABRIAL_MISSING_FLAG_VALUE",
+					Summary:        fmt.Sprintf("Missing directory argument for %s", a),
+					RemediationCmd: "fabrial doctor --dir <path>",
+					WhyOneLiner:    "Provide a non-flag workspace path after --dir.",
+					ExitCode:       2,
+				}
+				_ = ffe.Render(stderr, asJSON, showWhy)
+				return 2
+			}
+			projectDir = args[i+1]
+			i++
+		default:
+			if strings.HasPrefix(a, "--dir=") || strings.HasPrefix(a, "-d=") {
+				val := strings.TrimSpace(a[strings.IndexByte(a, '=')+1:])
+				if val == "" || strings.HasPrefix(val, "-") {
+					ffe := &ux.FixForwardError{
+						Tool:           "fabrial",
+						Code:           "FABRIAL_MISSING_FLAG_VALUE",
+						Summary:        fmt.Sprintf("Missing directory argument for %s", a),
+						RemediationCmd: "fabrial doctor --dir <path>",
+						WhyOneLiner:    "Provide a non-empty workspace path after --dir=.",
+						ExitCode:       2,
+					}
+					_ = ffe.Render(stderr, asJSON, showWhy)
+					return 2
+				}
+				projectDir = val
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				ffe := router.NewUnknownFlagError("fabrial doctor", a, "fabrial doctor --help", knownDoctorFlags)
+				_ = ffe.Render(stderr, asJSON, showWhy)
+				return 2
 			}
 		}
 	}
 
 	if doFix {
-		return runFix(args, projectDir, stdout, stderr)
+		return runFixWithStrict(args, projectDir, strictMode, stdout, stderr)
 	}
 
 	if doAirgap {
@@ -355,6 +516,12 @@ func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
 		_ = ffe.Render(stderr, asJSON, showWhy)
 		return ffe.ExitCode
 	}
+	if strictMode {
+		if ffe := doctor.CheckStrictHealth(results); ffe != nil {
+			_ = ffe.Render(stderr, asJSON, showWhy)
+			return ffe.ExitCode
+		}
+	}
 	return 0
 }
 
@@ -366,8 +533,14 @@ func handleFix(args []string) {
 }
 
 func runFix(args []string, defaultDir string, stdout, stderr io.Writer) int {
-	asJSON := false
-	showWhy := false
+	strictEnv := strings.TrimSpace(os.Getenv("FABRIAL_DOCTOR_STRICT"))
+	strictMode := strictEnv == "1" || strings.EqualFold(strictEnv, "true")
+	return runFixWithStrict(args, defaultDir, strictMode, stdout, stderr)
+}
+
+func runFixWithStrict(args []string, defaultDir string, strictMode bool, stdout, stderr io.Writer) int {
+	asJSON := argsWantJSON(args)
+	showWhy := argsWantWhy(args)
 	projectDir := defaultDir
 	if projectDir == "" {
 		projectDir = "."
@@ -376,13 +549,23 @@ func runFix(args []string, defaultDir string, stdout, stderr io.Writer) int {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case a == "--json":
+		case a == "--json" || a == "-json" || a == "--json=true" || a == "-json=true" || a == "--json=1" || a == "-json=1":
 			asJSON = true
-		case a == "--why":
+		case a == "--json=false" || a == "-json=false" || a == "--json=0" || a == "-json=0":
+			asJSON = false
+		case a == "--why" || a == "-why" || a == "--why=true" || a == "-why=true":
 			showWhy = true
-		case (a == "--dir" || a == "-d") && i+1 < len(args):
+		case a == "--why=false" || a == "-why=false":
+			showWhy = false
+		case a == "--strict" || a == "-strict":
+			strictMode = true
+		case (a == "--dir" || a == "-d") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-"):
 			projectDir = args[i+1]
 			i++
+		case strings.HasPrefix(a, "--dir=") || strings.HasPrefix(a, "-d="):
+			if val := strings.TrimSpace(a[strings.IndexByte(a, '=')+1:]); val != "" && !strings.HasPrefix(val, "-") {
+				projectDir = val
+			}
 		case a != "--fix" && a != "fix" && !strings.HasPrefix(a, "-") && targetPillar == "":
 			targetPillar = a
 		}
@@ -415,6 +598,12 @@ func runFix(args []string, defaultDir string, stdout, stderr io.Writer) int {
 			_ = ffe.Render(stderr, asJSON, showWhy)
 			return ffe.ExitCode
 		}
+		if strictMode {
+			if ffe := doctor.CheckStrictHealth([]doctor.PillarHealth{updatedReport}); ffe != nil {
+				_ = ffe.Render(stderr, asJSON, showWhy)
+				return ffe.ExitCode
+			}
+		}
 		return 0
 	}
 
@@ -441,6 +630,12 @@ func runFix(args []string, defaultDir string, stdout, stderr io.Writer) int {
 	if ffe := doctor.CheckRequiredHealth(updatedReports); ffe != nil {
 		_ = ffe.Render(stderr, asJSON, showWhy)
 		return ffe.ExitCode
+	}
+	if strictMode {
+		if ffe := doctor.CheckStrictHealth(updatedReports); ffe != nil {
+			_ = ffe.Render(stderr, asJSON, showWhy)
+			return ffe.ExitCode
+		}
 	}
 	return 0
 }

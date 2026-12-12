@@ -472,7 +472,7 @@ func runReceiptStatus(args []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "✓ fabrial: found %d BLPR-v1 receipt(s) across %d session(s) (read-only status; unverified)\n",
 		out.Count, len(out.Sessions))
 	_, _ = fmt.Fprintf(stdout, "  Next: fabrial receipt verify\n")
-	whyLine := "Status reads local receipt structure only; run `fabrial receipt verify` to validate Ed25519 signatures."
+	whyLine := "Status reads local receipt structure only; run `fabrial receipt verify` to validate ML-DSA-87 signatures."
 	if !showWhy {
 		whyLine += " (re-run with --why for receipt list)"
 	}

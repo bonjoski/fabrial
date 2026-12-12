@@ -81,18 +81,23 @@ func (e *FixForwardError) Render(w io.Writer, asJSON bool, showWhy bool) error {
 		whyLine := why
 		if !showWhy && deepWhy != "" {
 			codeArg := sanitizeSingleLine(strings.ToLower(e.Code))
-			hint := fmt.Sprintf("re-run with --why or `%s explain %s` for details", tool, codeArg)
-			if codeArg == "" {
-				hint = "re-run with --why for details"
-			}
-			if whyLine != "" {
-				whyLine = fmt.Sprintf("%s (%s)", whyLine, hint)
-			} else {
-				whyLine = fmt.Sprintf("Run `%s explain %s` (or re-run with --why) for details.", tool, codeArg)
+			isUsageErr := e.ExitCode == 2 || strings.Contains(codeArg, "unknown_flag") || strings.Contains(codeArg, "usage") || strings.Contains(codeArg, "conflicting_flags")
+			if !isUsageErr {
+				hint := fmt.Sprintf("re-run with --why or `%s explain %s` for details", tool, codeArg)
+				if codeArg == "" {
+					hint = "re-run with --why for details"
+				}
+				if whyLine != "" {
+					whyLine = fmt.Sprintf("%s (%s)", whyLine, hint)
+				} else {
+					whyLine = fmt.Sprintf("Run `%s explain %s` (or re-run with --why) for details.", tool, codeArg)
+				}
 			}
 		}
-		if _, err := fmt.Fprintf(w, "  Why:  %s\n", whyLine); err != nil {
-			return err
+		if whyLine != "" {
+			if _, err := fmt.Fprintf(w, "  Why:  %s\n", whyLine); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -140,6 +145,10 @@ func ValidateRemediationToken(token string) bool {
 // and Unicode bidi override characters to prevent terminal injection and clipboard hijacking.
 func SanitizeTerminalText(s string) string {
 	return sanitizeTerminalText(s)
+}
+
+func SanitizeSingleLine(s string) string {
+	return sanitizeSingleLine(s)
 }
 
 func sanitizeSingleLine(s string) string {

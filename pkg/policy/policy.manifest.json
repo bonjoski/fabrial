@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "fabrial",
   "display_name": "Fabrial Multi-Tier Security Fabric & Agent Router",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Dynamic multi-tier workstation router, ambient session broker, and EPVP v1 delegated policy orchestrator.",
   "category": "orchestration",
   "documentation_url": "https://github.com/bonjoski/fabrial/blob/main/README.md",

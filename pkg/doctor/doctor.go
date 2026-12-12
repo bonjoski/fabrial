@@ -44,18 +44,28 @@ const (
 	StatusOptional Status = "OPTIONAL"
 )
 
+// OverallStatus values summarize multi-pillar health for CI and operators.
+const (
+	OverallReady            = "READY"
+	OverallNeedsDaemonStart = "NEEDS_DAEMON_START"
+	OverallDegraded         = "DEGRADED"
+	OverallFail             = "FAIL"
+)
+
 // PillarHealth represents the diagnostic report for a single ecosystem component.
 type PillarHealth struct {
-	Pillar      PillarID      `json:"pillar"`
-	Role        string        `json:"role"`
-	Status      Status        `json:"status"`
-	Details     string        `json:"details"`
-	BinaryPath  string        `json:"binary_path,omitempty"`
-	SocketPath  string        `json:"socket_path,omitempty"`
-	Latency     time.Duration `json:"latency_ns,omitempty"`
-	Required    bool          `json:"required,omitempty"`
-	EPVPValid   *bool         `json:"epvp_valid,omitempty"`
-	EPVPDetails string        `json:"epvp_details,omitempty"`
+	Pillar         PillarID      `json:"pillar"`
+	Role           string        `json:"role"`
+	Status         Status        `json:"status"`
+	Details        string        `json:"details"`
+	BinaryPath     string        `json:"binary_path,omitempty"`
+	SocketPath     string        `json:"socket_path,omitempty"`
+	DaemonOffline  bool          `json:"daemon_offline,omitempty"`
+	RemediationCmd string        `json:"remediation_cmd,omitempty"`
+	Latency        time.Duration `json:"latency_ns,omitempty"`
+	Required       bool          `json:"required,omitempty"`
+	EPVPValid      *bool         `json:"epvp_valid,omitempty"`
+	EPVPDetails    string        `json:"epvp_details,omitempty"`
 }
 
 // NewProvenanceBinaryResolver adapts pkg/pillars 3-layer zero-execution binary provenance
@@ -217,7 +227,10 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 					ph.EPVPDetails = tr.Error
 					if ph.Status == StatusReady || ph.Status == StatusOnline {
 						ph.Status = StatusDegraded
+						ph.DaemonOffline = false
 						ph.Details = fmt.Sprintf("%s | EPVP policy invalid: %s", ph.Details, tr.Error)
+					} else {
+						ph.DaemonOffline = false
 					}
 				}
 				resultsMap[pid] = ph
@@ -225,15 +238,104 @@ func (in *Inspector) InspectAll(ctx context.Context, projectDir string) []Pillar
 		}
 	}
 
-	// Assemble canonical ordered slice
+	// Assemble canonical ordered slice and populate structured remediation_cmd hints.
 	ordered := make([]PillarHealth, 0, len(probers))
 	for _, pid := range CanonicalOrder {
 		if r, ok := resultsMap[pid]; ok {
+			if r.RemediationCmd == "" {
+				r.RemediationCmd = defaultRemediationCmd(r)
+			}
 			ordered = append(ordered, r)
 		}
 	}
 
 	return ordered
+}
+
+func isHealthyStatus(s Status) bool {
+	return s == StatusReady || s == StatusOnline || s == StatusOptional
+}
+
+func defaultRemediationCmd(r PillarHealth) string {
+	if isHealthyStatus(r.Status) {
+		return ""
+	}
+	lower := strings.ToLower(string(r.Pillar))
+	if r.BinaryPath == "" {
+		if lower == "locksmith" {
+			return "brew install bonjoski/tap/locksmith"
+		}
+		return fmt.Sprintf("brew install bonjoski/tap/%s", lower)
+	}
+	if r.DaemonOffline && (r.EPVPValid == nil || *r.EPVPValid) {
+		return "fabrial daemon start"
+	}
+	return fmt.Sprintf("fabrial doctor --fix %s", lower)
+}
+
+// ComputeOverallStatus classifies aggregate fabric health into READY, NEEDS_DAEMON_START, DEGRADED, or FAIL.
+// Uses a fail-closed status allowlist so unknown or empty results never report READY.
+func ComputeOverallStatus(results []PillarHealth) string {
+	if len(results) == 0 {
+		return OverallDegraded
+	}
+	hasUnhealthy := false
+	allUnhealthyOnlyDaemon := true
+	for _, r := range results {
+		healthy := isHealthyStatus(r.Status)
+		if r.Required && !healthy {
+			return OverallFail
+		}
+		if !healthy {
+			hasUnhealthy = true
+			if r.Status != StatusDegraded || !r.DaemonOffline || (r.EPVPValid != nil && !*r.EPVPValid) {
+				allUnhealthyOnlyDaemon = false
+			}
+		}
+	}
+	if !hasUnhealthy {
+		return OverallReady
+	}
+	if allUnhealthyOnlyDaemon {
+		return OverallNeedsDaemonStart
+	}
+	return OverallDegraded
+}
+
+// CheckStrictHealth fails closed whenever any pillar is outside {READY, ONLINE, OPTIONAL} (used by `fabrial doctor --strict`).
+func CheckStrictHealth(results []PillarHealth) *ux.FixForwardError {
+	if len(results) == 0 {
+		return &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_DOCTOR_STRICT_DEGRADED",
+			Summary:        "Strict doctor check failed (DEGRADED): zero pillars reported",
+			RemediationCmd: "fabrial doctor --fix",
+			WhyOneLiner:    "With --strict (or FABRIAL_DOCTOR_STRICT=1), diagnostics fail closed when pillar health cannot be verified.",
+			ExitCode:       1,
+		}
+	}
+	var degraded []string
+	for _, r := range results {
+		if !isHealthyStatus(r.Status) {
+			degraded = append(degraded, fmt.Sprintf("%s=%s", r.Pillar, r.Status))
+		}
+	}
+	if len(degraded) == 0 {
+		return nil
+	}
+	overall := ComputeOverallStatus(results)
+	remediation := "fabrial doctor --fix"
+	if overall == OverallNeedsDaemonStart {
+		remediation = "fabrial daemon start"
+	}
+	return &ux.FixForwardError{
+		Tool:           "fabrial",
+		Code:           "FABRIAL_DOCTOR_STRICT_DEGRADED",
+		Summary:        fmt.Sprintf("Strict doctor check failed (%s): %d/%d pillar(s) not ready (%s)", overall, len(degraded), len(results), strings.Join(degraded, ", ")),
+		RemediationCmd: remediation,
+		WhyOneLiner:    "With --strict (or FABRIAL_DOCTOR_STRICT=1), any DEGRADED or OFFLINE pillar fails closed for CI gating.",
+		ExitCode:       1,
+	}
 }
 
 func pillarIDForTool(tool string) (PillarID, bool) {
@@ -356,12 +458,13 @@ func (in *Inspector) probeLocksmith(ctx context.Context, _ string) PillarHealth 
 
 	if binErr == nil {
 		return PillarHealth{
-			Pillar:     PillarLocksmith,
-			Role:       "Ephemeral Secret Lease Daemon",
-			Status:     StatusDegraded,
-			Details:    fmt.Sprintf("Available at %s (socket %s offline; run 'fabrial daemon start')", bin, sock),
-			BinaryPath: bin,
-			SocketPath: sock,
+			Pillar:        PillarLocksmith,
+			Role:          "Ephemeral Secret Lease Daemon",
+			Status:        StatusDegraded,
+			Details:       fmt.Sprintf("Available at %s (socket %s offline; run 'fabrial daemon start')", bin, sock),
+			BinaryPath:    bin,
+			SocketPath:    sock,
+			DaemonOffline: true,
 		}
 	}
 
@@ -410,12 +513,13 @@ func (in *Inspector) probeAegisbox(ctx context.Context, _ string) PillarHealth {
 
 	if binErr == nil {
 		return PillarHealth{
-			Pillar:     PillarAegisbox,
-			Role:       "Tier 2 MicroVM Isolation Engine",
-			Status:     StatusDegraded,
-			Details:    fmt.Sprintf("Available at %s (daemon socket %s offline; run 'fabrial daemon start')", bin, sock),
-			BinaryPath: bin,
-			SocketPath: sock,
+			Pillar:        PillarAegisbox,
+			Role:          "Tier 2 MicroVM Isolation Engine",
+			Status:        StatusDegraded,
+			Details:       fmt.Sprintf("Available at %s (daemon socket %s offline; run 'fabrial daemon start')", bin, sock),
+			BinaryPath:    bin,
+			SocketPath:    sock,
+			DaemonOffline: true,
 		}
 	}
 
@@ -460,12 +564,13 @@ func (in *Inspector) probeArgus(ctx context.Context, _ string) PillarHealth {
 
 	if binErr == nil {
 		return PillarHealth{
-			Pillar:     PillarArgus,
-			Role:       "SIEM Telemetry & Killswitch Bus",
-			Status:     StatusDegraded,
-			Details:    fmt.Sprintf("Available at %s (bus socket %s offline; run 'fabrial daemon start')", bin, sock),
-			BinaryPath: bin,
-			SocketPath: sock,
+			Pillar:        PillarArgus,
+			Role:          "SIEM Telemetry & Killswitch Bus",
+			Status:        StatusDegraded,
+			Details:       fmt.Sprintf("Available at %s (bus socket %s offline; run 'fabrial daemon start')", bin, sock),
+			BinaryPath:    bin,
+			SocketPath:    sock,
+			DaemonOffline: true,
 		}
 	}
 
@@ -584,6 +689,7 @@ func FormatTable(results []PillarHealth) string {
 	}
 
 	sb.WriteString(strings.Repeat("─", 75))
+	sb.WriteString(fmt.Sprintf("\nOverall Status: %s", ComputeOverallStatus(results)))
 
 	hasDegraded := false
 	for _, r := range results {
