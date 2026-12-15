@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/fabrial/pkg/doctor"
 	"github.com/bonjoski/fabrial/pkg/pillars"
@@ -538,6 +539,264 @@ func TestFabrial_RootUnknownFlagAndConflicts(t *testing.T) {
 		}}
 		if got := doctor.ComputeOverallStatus(insecure); got != doctor.OverallDegraded {
 			t.Fatalf("expected DEGRADED for insecure socket, got %s", got)
+		}
+	})
+}
+
+func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
+	t.Run("VersionJSONAndShort", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runVersion([]string{"--json"}, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("version --json failed: code=%d stderr=%q", code, stderr.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("invalid version json: %v (%q)", err, stdout.String())
+		}
+		if out["version"] != "0.8.2" || out["go_version"] == "" || out["os_arch"] != runtime.GOOS+"/"+runtime.GOARCH {
+			t.Fatalf("unexpected version --json: %+v", out)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runVersion([]string{"--short"}, &stdout, &stderr); code != 0 || strings.TrimSpace(stdout.String()) != "v0.8.2" {
+			t.Fatalf("version --short = %q (code=%d), want v0.8.2", stdout.String(), code)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runVersion([]string{"--bogus", "--json"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 on bogus version flag, got %d", code)
+		}
+	})
+
+	t.Run("DoctorSummaryJSON", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
+		defer restore()
+
+		var stdout, stderr bytes.Buffer
+		code := runDoctor([]string{"--summary", "--json"}, t.TempDir(), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doctor --summary --json exit=%d stderr=%q", code, stderr.String())
+		}
+		var sum doctor.SummaryReport
+		if err := json.Unmarshal(stdout.Bytes(), &sum); err != nil {
+			t.Fatalf("unmarshal SummaryReport: %v (%q)", err, stdout.String())
+		}
+		if sum.OverallStatus == "" || len(sum.Pillars) != 7 || sum.SelfState.Status == "" {
+			t.Fatalf("unexpected SummaryReport: %+v", sum)
+		}
+	})
+
+	t.Run("RunDryRunJSON_SessionAndDaemonJSON", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		var stdout, stderr bytes.Buffer
+
+		if code := runExec([]string{"--dry-run", "--json", "--", "gofmt", "-w", "."}, &stdout, &stderr); code != 0 {
+			t.Fatalf("run --dry-run --json failed: code=%d stderr=%q", code, stderr.String())
+		}
+		var dec map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &dec); err != nil || dec["dry_run"] != true || dec["tier"] != "Tier 1 (Airlock Kernel Sandbox)" {
+			t.Fatalf("unexpected dry-run json: err=%v dec=%+v raw=%q", err, dec, stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runSession([]string{"list", "--json"}, &stdout, &stderr); code != 0 || strings.TrimSpace(stdout.String()) != "[]" {
+			t.Fatalf("session list --json failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runSession([]string{"begin", "--non-interactive", "--json"}, &stdout, &stderr); code != 2 || stdout.Len() != 0 {
+			t.Fatalf("session begin --non-interactive without --no-bio should exit 2, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runQueue([]string{"status", "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("queue status --json failed: code=%d err=%q", code, stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runDaemon([]string{"status", "--json"}, t.TempDir(), &stdout, &stderr); code != 0 {
+			t.Fatalf("daemon status --json failed: code=%d err=%q", code, stderr.String())
+		}
+		var dOut map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &dOut); err != nil || dOut["action"] != "status" {
+			t.Fatalf("unexpected daemon status --json: err=%v out=%q", err, stdout.String())
+		}
+	})
+
+	t.Run("InitAutoConjoinerAndRollback", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		workDir := t.TempDir()
+		binDir := t.TempDir()
+		createFakePillarBin(t, binDir, "mcp-conjoiner-proxy")
+		t.Setenv("HOME", tmpHome)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		claudePath := filepath.Join(workDir, ".mcp.json")
+		origBody := "{\n  \"mcpServers\": {\n    \"custom\": {\n      \"command\": \"echo\"\n    }\n  }\n}\n"
+		if err := os.WriteFile(claudePath, []byte(origBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Default init --mcp --apply auto-wraps with mcp-conjoiner-proxy when on PATH.
+		var stdout, stderr bytes.Buffer
+		if code := runInit([]string{"--mcp", "--target", "claude", "--dir", workDir, "--apply", "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init --mcp --apply failed: code=%d err=%q", code, stderr.String())
+		}
+		appliedBytes, _ := os.ReadFile(claudePath)
+		if !strings.Contains(string(appliedBytes), "mcp-conjoiner-proxy") {
+			t.Fatalf("expected auto-enabled conjoiner wrap, got:\n%s", string(appliedBytes))
+		}
+
+		// --no-conjoiner-wrap explicitly opts out.
+		stdout.Reset()
+		stderr.Reset()
+		if code := runInit([]string{"--mcp", "--target", "claude", "--dir", workDir, "--no-conjoiner-wrap", "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init --mcp --no-conjoiner-wrap failed: code=%d err=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `"conjoiner_wrapped":false`) {
+			t.Fatalf("expected conjoiner_wrapped=false, got: %s", stdout.String())
+		}
+
+		// --rollback restores original file from .bak.<ts>.
+		stdout.Reset()
+		stderr.Reset()
+		if code := runInit([]string{"--rollback", "--target", "claude", "--dir", workDir, "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init --rollback failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+		}
+		restored, _ := os.ReadFile(claudePath)
+		if string(restored) != origBody {
+			t.Fatalf("rollback content mismatch: got %q, want %q", string(restored), origBody)
+		}
+
+		// Symlink backup file MUST be refused fail-closed.
+		symTarget := filepath.Join(t.TempDir(), "evil")
+		_ = os.WriteFile(symTarget, []byte("{}"), 0o600)
+		_ = os.Symlink(symTarget, claudePath+".bak.9999999999")
+		stdout.Reset()
+		stderr.Reset()
+		if code := runInit([]string{"--rollback", "--target", "claude", "--dir", workDir, "--json"}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected symlink backup to fail closed during --rollback")
+		}
+	})
+
+	t.Run("ExplainCompletionAndGC", func(t *testing.T) {
+		for _, topic := range []string{"hooks", "trust", "receipt", "exit-codes"} {
+			var stdout, stderr bytes.Buffer
+			if code := runExplain([]string{topic, "--json"}, &stdout, &stderr); code != 0 || stdout.Len() == 0 {
+				t.Fatalf("explain %s failed: code=%d err=%q", topic, code, stderr.String())
+			}
+		}
+
+		for _, sh := range []string{"bash", "zsh", "fish"} {
+			var stdout, stderr bytes.Buffer
+			if code := runCompletion([]string{sh}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "fabrial") {
+				t.Fatalf("completion %s failed: code=%d", sh, code)
+			}
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runCompletion([]string{"bad-shell", "--json"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 on invalid completion shell, got %d", code)
+		}
+
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		fabDir := filepath.Join(tmpHome, ".fabrial")
+		if err := os.MkdirAll(fabDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		staleTmp := filepath.Join(fabDir, "sessions.json.999.tmp")
+		if err := os.WriteFile(staleTmp, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-2 * time.Hour)
+		_ = os.Chtimes(staleTmp, oldTime, oldTime)
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runGC([]string{"--dry-run", "--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("gc --dry-run failed: code=%d err=%q", code, stderr.String())
+		}
+		if _, err := os.Lstat(staleTmp); err != nil {
+			t.Fatalf("gc --dry-run deleted stale tmp file: %v", err)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runGC([]string{"--json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("gc failed: code=%d err=%q", code, stderr.String())
+		}
+		if _, err := os.Lstat(staleTmp); !os.IsNotExist(err) {
+			t.Fatalf("expected gc to remove stale tmp file, err=%v", err)
+		}
+
+		// Symlinked ~/.fabrial must fail closed on gc without touching targets.
+		symHome := t.TempDir()
+		t.Setenv("HOME", symHome)
+		symTarget := filepath.Join(symHome, "outside")
+		_ = os.MkdirAll(symTarget, 0o700)
+		_ = os.Symlink(symTarget, filepath.Join(symHome, ".fabrial"))
+		stdout.Reset()
+		stderr.Reset()
+		if code := runGC([]string{"--json"}, &stdout, &stderr); code != 1 {
+			t.Fatalf("expected symlinked ~/.fabrial to fail closed on gc (exit 1), got %d err=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("FailClosedGuards_SymlinkTrustStoreAndConflictingFlags", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		fabDir := filepath.Join(tmpHome, ".fabrial")
+		if err := os.MkdirAll(fabDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		targetTrust := filepath.Join(tmpHome, "target-trust.json")
+		_ = os.WriteFile(targetTrust, []byte("{}"), 0o600)
+		_ = os.Symlink(targetTrust, filepath.Join(fabDir, "trusted-pillars.json"))
+
+		var stdout, stderr bytes.Buffer
+		if code := runDoctor([]string{"--summary", "--strict", "--json"}, fabDir, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected doctor --summary --strict to fail closed when trusted-pillars.json is a symlink, out=%q", stdout.String())
+		}
+		var rep struct {
+			OverallStatus string `json:"overall_status"`
+			SelfState     struct {
+				Status           string `json:"status"`
+				TrustStoreStatus string `json:"trust_store_status"`
+			} `json:"self_state"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal doctor summary json: %v (%s)", err, stdout.String())
+		}
+		if rep.SelfState.Status != "DEGRADED" || rep.OverallStatus != "DEGRADED" {
+			t.Fatalf("expected DEGRADED self_state and overall_status, got %+v", rep)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runInit([]string{"--hooks", "--rollback", "--json"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected init --hooks --rollback to return 2, got %d", code)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runInit([]string{"--apply", "--rollback", "--json"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected init --apply --rollback to return 2, got %d", code)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runDaemon([]string{"start", "--wait", "--timeout=bad", "--json"}, t.TempDir(), &stdout, &stderr); code != 2 {
+			t.Fatalf("expected daemon start --wait --timeout=bad to return 2, got %d", code)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runSession([]string{"begin", "--ttl", "bogus", "--no-bio", "--non-interactive", "--json"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected session begin --ttl bogus to return 2, got %d", code)
 		}
 	})
 }

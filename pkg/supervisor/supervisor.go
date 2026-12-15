@@ -34,6 +34,7 @@ const (
 type ServiceStatus struct {
 	Name       string       `json:"name"`
 	State      ServiceState `json:"state"`
+	Ready      bool         `json:"ready,omitempty"`
 	PID        int          `json:"pid,omitempty"`
 	Target     string       `json:"target,omitempty"`
 	Message    string       `json:"message"`
@@ -376,6 +377,7 @@ func (s *Supervisor) StartService(ctx context.Context, def ServiceDef) ServiceSt
 		return ServiceStatus{
 			Name:       def.Name,
 			State:      StateRunning,
+			Ready:      true,
 			PID:        pid,
 			Target:     target,
 			BinaryPath: bin,
@@ -514,6 +516,7 @@ func (s *Supervisor) QueryStatus(ctx context.Context, def ServiceDef) ServiceSta
 		return ServiceStatus{
 			Name:     def.Name,
 			State:    StateRunning,
+			Ready:    true,
 			PID:      pid,
 			Target:   target,
 			Required: def.Required,

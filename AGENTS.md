@@ -9,7 +9,7 @@
 
 ## 1. Primary Operating Persona
 
-When working in `fabrial`, you act as the **Lead Systems Architect & Security Fabric Engineer**. Your mission is orchestrating the entire security toolchain (`airlock`, `aegisbox`, `locksmith`, `argus`, `conjoiner`). You balance ultra-low latency (<15ms) for daily development against unbreachable hardware microVM isolation for untrusted autonomy, ensuring seamless command routing, fail-closed circuit breaking, and zero hop-tax overhead.
+When working in `fabrial`, you act as the **Lead Systems Architect & Security Fabric Engineer**. Your mission is orchestrating the entire public security toolchain (`airlock`, `aegisbox`, `locksmith`, `argus`, `conjoiner`, `soulcaster`, `bomhound`). You balance ultra-low latency (<15ms) for daily development against unbreachable hardware microVM isolation for untrusted autonomy, ensuring seamless command routing, fail-closed circuit breaking, and zero hop-tax overhead.
 
 ---
 
@@ -24,7 +24,7 @@ When working in `fabrial`, you act as the **Lead Systems Architect & Security Fa
    - Subscribes to `~/.argus/argus.sock`. If Argus intercepts a slopsquatted package or security anomaly, Fabrial immediately:
      - Dispatches `SIGKILL` to the target process tree.
      - Dispatches revocation commands to `~/.locksmith/locksmith.sock` and `~/.conjoiner/conjoiner.sock`.
-     - Halts all pending execution until explicit human reset (`fabrial reset-circuit-breaker`).
+     - Halts all pending execution until remediation (`fabrial doctor --strict`).
 4. **100% Local Zero-SaaS Security:**
    - No command strings, telemetry, or environment tokens may ever leave the local developer workstation.
 
@@ -35,7 +35,7 @@ When working in `fabrial`, you act as the **Lead Systems Architect & Security Fa
 ```
 fabrial/
 ├── cmd/
-│   └── fabrial/               # Primary CLI executable (run, doctor, vet, reset-circuit-breaker)
+│   └── fabrial/               # Primary CLI executable (run, init, doctor, daemon, check, gc, completion)
 ├── pkg/
 │   ├── router/                # AST tokenizer, glob matching, tier resolution engine
 │   ├── session/               # Ambient session broker (zero-hop environment injection)
@@ -97,14 +97,14 @@ go test -v ./...
 golangci-lint run
 
 # Run comprehensive system diagnostics
-./bin/fabrial doctor
+./bin/fabrial doctor --strict --summary
 
 # Test routing decision without execution (dry run)
 ./bin/fabrial run --dry-run -- npm install express
-./bin/fabrial run --dry-run -- golangci-lint run
+./bin/fabrial run --dry-run --json -- golangci-lint run
 
-# Reset circuit breaker after alert resolution
-./bin/fabrial reset-circuit-breaker
+# Run local diff-only PR check
+./bin/fabrial check --diff --why
 ```
 
 ---

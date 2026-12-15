@@ -1,29 +1,38 @@
-# Fabrial
+# Fabrial (`bonjoski/fabrial` v0.8.2, PUBLIC_OSS)
 
-> Sovereign AI agent security fabric and dynamic multi-tier router coordinating kernel sandboxing, hardware microVMs, and biometric credential injection.
+> Sovereign AI agent security fabric and dynamic multi-tier router coordinating all 7 public security pillars (`airlock`, `aegisbox`, `argus`, `locksmith`, `conjoiner`, `soulcaster`, `bomhound`).
 
 ## Core Capabilities
-- Dynamic Multi-Tier Command Routing: Evaluates commands via AST heuristics and `fabrial.yaml`, dispatching to Tier 1 (Airlock kernel sandbox, <15ms) or Tier 2 (Aegisbox microVM, ~100ms hardware boundary).
-- Ambient Session Broker: Zero-hop environment injection for frictionless agent routing.
-- Circuit Breaker Tripwire Bus: Listens on `~/.argus/argus.sock`; triggers process SIGKILL and dispatches credential revocation to Locksmith and Conjoiner on policy breach.
-- Health Probes: `fabrial doctor` validates kernel sandbox hooks, microVM sockets, and daemon states.
+- **Dynamic Multi-Tier Command Routing:** Evaluates commands via AST heuristics and `fabrial.yaml`, dispatching to Tier 1 (`airlock` kernel sandbox, `<15ms`) or Tier 2 (`aegisbox` microVM, `~100ms` hardware boundary).
+- **Ambient Session Broker:** Zero-hop environment injection (`CONJOINER_TASK_TOKEN`, `FABRIAL_SESSION_ACTIVE`, `FABRIAL_SESSION_ID`, `FABRIAL_RECEIPT_DIR`, `FABRIAL_WORKTREE_ROOT`).
+- **Circuit Breaker Tripwire Bus:** Listens on `~/.argus/argus.sock`; terminates compromised trees and dispatches revocation to Locksmith and Conjoiner on policy breach.
+- **7-Pillar Health & Self-State Probes:** `fabrial doctor [--strict] [--summary] [--airgap] [--fix] [--json]` verifies all 7 public pillars and `~/.fabrial` state.
 
-## CLI Usage
-- `fabrial run -- <command>`: Executes command under dynamically evaluated security tier.
-- `fabrial run --dry-run -- <command>`: Evaluates and displays the routing tier decision without executing.
-- `fabrial doctor`: Verifies host security hooks and daemon sockets.
-- `fabrial vet`: Lints `fabrial.yaml` configuration.
-- `fabrial reset-circuit-breaker`: Clears tripwire lock after security event resolution.
+## CLI Subcommands
+- `fabrial run [flags] [--] <command> [args...]` *(canonical)* / `fabrial exec [flags] [--] <command> [args...]`: Execute command with dynamic Tier 1/2 confinement (`--dry-run --json` supported).
+- `fabrial init [--dir <path>] [--mcp|--hooks] [--apply|--rollback] [--dry-run] [--global] [--target <ide>] [--conjoiner-wrap|--no-conjoiner-wrap] [--non-interactive] [--json] [--why]`: Detect stack or configure IDE MCP/hooks (targets: `all`, `antigravity`, `claude`, `codex`, `cursor`, `gemini`, `superengineering`, `vscode`; auto-wraps with `mcp-conjoiner-proxy` on `--mcp` when present).
+- `fabrial doctor [--strict] [--summary] [--airgap] [--fix] [--dir <path>] [--json] [--why]`: Probe all 7 public pillars + `~/.fabrial` state (`FABRIAL_DOCTOR_STRICT=1` supported).
+- `fabrial fix [pillar] [--strict] [--json]`: Remediate degraded local components.
+- `fabrial daemon [status|start|stop|restart] [--wait] [--timeout <dur>] [--json]`: Manage resident Locksmith/Argus/Aegisbox daemons.
+- `fabrial session [begin|child|env|list|kill|launch] [--json] [--non-interactive]`: Manage ambient sessions (`--no-bio` required with `--non-interactive`).
+- `fabrial queue [status] [--json]`: Inspect Tier 2 microVM execution queue depth.
+- `fabrial check [--diff] [--dir <path>] [--base <ref>] [--ai-target <local-url>] [--json] [--why]`: Worktree-local diff-only PR gate dry-run.
+- `fabrial hook eval --client <claude|cursor|gemini> --event <pre-tool|post-tool> [--strict] [--worktree <dir>] [--debug]`: Native IDE lifecycle hook evaluator.
+- `fabrial receipt [verify|status] [--session <id>] [--dir <path>] [--pubkey-b64 <b64>] [--json] [--why]`: Inspect/verify `BLPR-v1` DSSE receipts.
+- `fabrial policy [manifest|validate|status|pull] [--dir <path>] [--json]`: Inspect PPMS v1 manifests and validate EPVP v1 `fabrial.yaml` policy blocks.
+- `fabrial trust [pillar <name>|list|remove <name>] [--json]`: Manage CNSA 2.0 `SHA-512` pillar provenance pins in `~/.fabrial/trusted-pillars.json`.
+- `fabrial explain <init|check|sandbox|secrets|slopsquat|hooks|trust|receipt|exit-codes> [--json]`: Explain security controls and exit codes.
+- `fabrial circuit-breaker [listen|status] [--socket <path>]`: Inspect/run local tripwire listener (`breaker` alias).
+- `fabrial integrate [superengineering|antigravity] [path] [--global]`: Legacy IDE integration helper.
+- `fabrial launch [--profile <name>] [--no-airlock] [--allow-degraded-local] [--] <command> [args...]`: Launch session-confined editor/agent.
+- `fabrial serve [--socket <path>] [--port <n>] [--no-tcp]`: Run local Fabrial UNIX/loopback control plane.
+- `fabrial top [--snapshot] [--json] [--dir <path>]`: Local $N=8$ mission control TUI/snapshot.
+- `fabrial gc [--dry-run] [--json]`: Prune expired sessions and stale temp files under `~/.fabrial`.
+- `fabrial completion <bash|zsh|fish>`: Output shell completion script.
+- `fabrial version [--json|--short]`: Print version and VCS/Go provenance.
+- Legacy auth helpers: `fabrial auth`, `fabrial register`, `fabrial login`, `fabrial status`, `fabrial sync`.
 
-## Key Sockets & Paths
-- Configuration: `fabrial.yaml`
-- Control Socket: `~/.fabrial/fabrial.sock`
-- Dependency Sockets: `~/.argus/argus.sock`, `~/.locksmith/locksmith.sock`, `~/.conjoiner/conjoiner.sock`, `~/.aegisbox/aegisboxd.sock`
-- Documentation: README.md & AGENTS.md
-
-
-## Paved-Road Integration (`2026-11-22`: `UB-CLI-v2`, `BLPR-v1` & `UB-MCP-v1`)
-- Zero-config onboarding: `fabrial init [--json]`, `fabrial init --mcp [--apply] [--global] [--target all|antigravity|claude|cursor] [--conjoiner-wrap]`
-- Worktree-local PR dry-run & progressive disclosure: `fabrial check --diff [--why|--json]`, `fabrial explain [topic] [--json]`
-- Local provenance receipts (`BLPR-v1`, DSSE / in-toto Statement v1): `fabrial receipt status [--json]`, `fabrial receipt verify [--session <id>] [--pubkey-b64 <b64>] [--json] [--why]`
-- Safe Harbor session env: exports `FABRIAL_SESSION_ID`, `FABRIAL_RECEIPT_DIR`, `FABRIAL_WORKTREE_ROOT` (zero cloud control plane vars).
+## Autonomous Agent Boundaries & Exit Codes
+- **`[AGENT-SAFE]` (Read-Only):** `fabrial init` (without `--apply`/`--rollback`), `fabrial init --mcp` (dry-run), `fabrial check --diff`, `fabrial doctor` (without `--fix`), `fabrial daemon status`, `fabrial session list`, `fabrial queue status`, `fabrial receipt status|verify`, `fabrial explain`, `fabrial gc --dry-run`, `fabrial run --dry-run`, `fabrial version`, `fabrial completion`.
+- **`[HUMAN-CONFIRM]` (Mutating / Hardware Prompts):** `fabrial init --apply`, `fabrial init --rollback`, `fabrial fix`, `fabrial doctor --fix`, `fabrial daemon start|stop|restart`, `fabrial session begin` (without `--no-bio`), `fabrial trust pillar`, `fabrial gc` (without `--dry-run`).
+- Exit codes: `0` ok | `1` runtime / degraded strict doctor | `2` usage / unknown flag / conflicting flags | `10` policy denial | `126` pinned pillar missing/tampered.

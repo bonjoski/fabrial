@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -188,6 +189,186 @@ func NormalizeMCPTargets(raw []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// MCPRollbackTargetResult reports the outcome of rolling back a single IDE config target.
+type MCPRollbackTargetResult struct {
+	Target       string `json:"target"`
+	ConfigPath   string `json:"config_path"`
+	BackupPath   string `json:"backup_path,omitempty"`
+	Restored     bool   `json:"restored"`
+	Planned      bool   `json:"planned,omitempty"`
+	NoBackup     bool   `json:"no_backup,omitempty"`
+	DryRun       bool   `json:"dry_run,omitempty"`
+	Detail       string `json:"detail"`
+}
+
+// MCPRollbackReport aggregates restore results across requested IDE MCP targets.
+type MCPRollbackReport struct {
+	Tool    string                    `json:"tool"`
+	Mode    string                    `json:"mode"` // "dry-run" or "rolled-back"
+	Global  bool                      `json:"global"`
+	Results []MCPRollbackTargetResult `json:"results"`
+}
+
+// RollbackMCP restores the newest `.bak.<ts>` backup for each requested IDE MCP target
+// under strict os.OpenRoot + Lstat non-symlink verification.
+func RollbackMCP(opts MCPInitOptions, dryRun bool) (*MCPRollbackReport, error) {
+	targets, err := NormalizeMCPTargets(opts.Targets)
+	if err != nil {
+		return nil, err
+	}
+	worktreeDir := strings.TrimSpace(opts.WorktreeDir)
+	if worktreeDir == "" {
+		worktreeDir = "."
+	}
+	absWorktree, err := filepath.Abs(worktreeDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve worktree dir: %w", err)
+	}
+	explicitHome := strings.TrimSpace(opts.HomeDir) != ""
+	homeDir := strings.TrimSpace(opts.HomeDir)
+	if homeDir == "" {
+		homeDir, err = os.UserHomeDir()
+		if err != nil && opts.Global {
+			return nil, fmt.Errorf("determine home directory: %w", err)
+		}
+	}
+	mode := "rolled-back"
+	if dryRun {
+		mode = "dry-run"
+	}
+	rep := &MCPRollbackReport{
+		Tool:    "fabrial",
+		Mode:    mode,
+		Global:  opts.Global,
+		Results: make([]MCPRollbackTargetResult, 0, len(targets)),
+	}
+
+	for _, target := range targets {
+		baseDir, relPath, rerr := resolveMCPTargetPath(target, absWorktree, homeDir, strings.TrimSpace(opts.ConfigDir), explicitHome, opts.Global)
+		if rerr != nil {
+			return nil, rerr
+		}
+		fullPath := filepath.Join(baseDir, relPath)
+		if err := checkNoSymlinksAlongRel(baseDir, relPath); err != nil {
+			return nil, err
+		}
+		parentDir := filepath.Dir(fullPath)
+		baseName := filepath.Base(fullPath)
+		entries, derr := os.ReadDir(parentDir)
+		if derr != nil {
+			if os.IsNotExist(derr) {
+				rep.Results = append(rep.Results, MCPRollbackTargetResult{
+					Target:     target,
+					ConfigPath: fullPath,
+					NoBackup:   true,
+					DryRun:     dryRun,
+					Detail:     "target directory does not exist; no backups found",
+				})
+				continue
+			}
+			return nil, derr
+		}
+
+		bestName, bestTS := "", int64(-1)
+		prefix := baseName + ".bak."
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			tsPart := strings.TrimPrefix(name, prefix)
+			if dot := strings.IndexByte(tsPart, '.'); dot >= 0 {
+				tsPart = tsPart[:dot]
+			}
+			ts, perr := strconv.ParseInt(tsPart, 10, 64)
+			if perr != nil {
+				continue
+			}
+			if ts > bestTS || (ts == bestTS && name > bestName) {
+				bestTS = ts
+				bestName = name
+			}
+		}
+
+		if bestName == "" {
+			rep.Results = append(rep.Results, MCPRollbackTargetResult{
+				Target:     target,
+				ConfigPath: fullPath,
+				NoBackup:   true,
+				DryRun:     dryRun,
+				Detail:     "no backup files found",
+			})
+			continue
+		}
+
+		bakPath := filepath.Join(parentDir, bestName)
+		root, oerr := os.OpenRoot(parentDir)
+		if oerr != nil {
+			return nil, oerr
+		}
+		lfi, lerr := root.Lstat(bestName)
+		if lerr != nil {
+			_ = root.Close()
+			return nil, lerr
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			_ = root.Close()
+			return nil, symlinkFixForwardError(bakPath)
+		}
+		if !lfi.Mode().IsRegular() {
+			_ = root.Close()
+			return nil, fmt.Errorf("backup %s is not a regular file", bakPath)
+		}
+		if cfi, cerr := root.Lstat(baseName); cerr == nil && cfi.Mode()&os.ModeSymlink != 0 {
+			_ = root.Close()
+			return nil, symlinkFixForwardError(fullPath)
+		}
+		f, ferr := root.Open(bestName)
+		if ferr != nil {
+			_ = root.Close()
+			return nil, ferr
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, 4*1024*1024+1))
+		_ = f.Close()
+		if rerr != nil {
+			_ = root.Close()
+			return nil, rerr
+		}
+		if len(data) > 4*1024*1024 {
+			_ = root.Close()
+			return nil, fmt.Errorf("backup %s exceeds 4 MiB limit", bakPath)
+		}
+
+		if dryRun {
+			_ = root.Close()
+			rep.Results = append(rep.Results, MCPRollbackTargetResult{
+				Target:     target,
+				ConfigPath: fullPath,
+				BackupPath: bakPath,
+				Planned:    true,
+				DryRun:     true,
+				Detail:     fmt.Sprintf("would restore %s -> %s", bakPath, fullPath),
+			})
+			continue
+		}
+
+		if err := atomicWriteConfigInRoot(root, fullPath, baseName, data); err != nil {
+			_ = root.Close()
+			return nil, err
+		}
+		_ = root.Remove(bestName)
+		_ = root.Close()
+		rep.Results = append(rep.Results, MCPRollbackTargetResult{
+			Target:     target,
+			ConfigPath: fullPath,
+			BackupPath: bakPath,
+			Restored:   true,
+			Detail:     fmt.Sprintf("restored %s -> %s", bakPath, fullPath),
+		})
+	}
+	return rep, nil
 }
 
 // PlanAndApplyMCP performs a strictly read-only dry-run diff by default (Apply=false).
@@ -587,6 +768,41 @@ func writeAtomicBackup(configPath string, original []byte, ts time.Time) (string
 		return backupPath, nil
 	}
 	return "", fmt.Errorf("unable to allocate unique backup path for %s", configPath)
+}
+
+func atomicWriteConfigInRoot(root *os.Root, configPath, baseName string, data []byte) error {
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("generate temp nonce: %w", err)
+	}
+	tmpName := fmt.Sprintf("%s.tmp.%s", baseName, hex.EncodeToString(nonce))
+	f, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("create temp config %s: %w", tmpName, err)
+	}
+	if _, wErr := f.Write(data); wErr != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("write temp config %s: %w", tmpName, wErr)
+	}
+	if sErr := f.Sync(); sErr != nil {
+		_ = f.Close()
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("fsync temp config %s: %w", tmpName, sErr)
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("close temp config %s: %w", tmpName, cErr)
+	}
+	if fi, lErr := root.Lstat(baseName); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = root.Remove(tmpName)
+		return symlinkFixForwardError(configPath)
+	}
+	if err := root.Rename(tmpName, baseName); err != nil {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("atomic rename %s: %w", configPath, err)
+	}
+	return nil
 }
 
 func atomicWriteConfig(configPath string, data []byte) error {

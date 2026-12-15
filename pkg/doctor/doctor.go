@@ -302,6 +302,18 @@ func ComputeOverallStatus(results []PillarHealth) string {
 	return OverallDegraded
 }
 
+// ComputeOverallStatusWithSelf folds local ~/.fabrial SelfState into ComputeOverallStatus.
+func ComputeOverallStatusWithSelf(results []PillarHealth, self SelfState) string {
+	base := ComputeOverallStatus(results)
+	if base == OverallFail {
+		return base
+	}
+	if self.Status == "DEGRADED" {
+		return OverallDegraded
+	}
+	return base
+}
+
 // CheckStrictHealth fails closed whenever any pillar is outside {READY, ONLINE, OPTIONAL} (used by `fabrial doctor --strict`).
 func CheckStrictHealth(results []PillarHealth) *ux.FixForwardError {
 	if len(results) == 0 {
@@ -336,6 +348,24 @@ func CheckStrictHealth(results []PillarHealth) *ux.FixForwardError {
 		WhyOneLiner:    "With --strict (or FABRIAL_DOCTOR_STRICT=1), any DEGRADED or OFFLINE pillar fails closed for CI gating.",
 		ExitCode:       1,
 	}
+}
+
+// CheckStrictHealthWithSelf enforces CheckStrictHealth and also fails closed if SelfState is DEGRADED.
+func CheckStrictHealthWithSelf(results []PillarHealth, self SelfState) *ux.FixForwardError {
+	if ffe := CheckStrictHealth(results); ffe != nil {
+		return ffe
+	}
+	if self.Status == "DEGRADED" {
+		return &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_DOCTOR_STRICT_DEGRADED",
+			Summary:        fmt.Sprintf("Strict doctor check failed (DEGRADED): local Fabrial state unsafe (%s)", self.Details),
+			RemediationCmd: "fabrial doctor --fix",
+			WhyOneLiner:    "With --strict (or FABRIAL_DOCTOR_STRICT=1), local ~/.fabrial state symlinks or insecure permissions fail closed for CI gating.",
+			ExitCode:       1,
+		}
+	}
+	return nil
 }
 
 func pillarIDForTool(tool string) (PillarID, bool) {
@@ -707,6 +737,113 @@ func FormatTable(results []PillarHealth) string {
 // FormatJSON serializes the diagnostic report into JSON.
 func FormatJSON(results []PillarHealth) ([]byte, error) {
 	return json.MarshalIndent(results, "", "  ")
+}
+
+// SelfState reports read-only health of Fabrial's own local workstation state (~/.fabrial).
+type SelfState struct {
+	HomeDir          string `json:"home_dir,omitempty"`
+	SocketPath       string `json:"socket_path,omitempty"`
+	SocketStatus     string `json:"socket_status"`
+	PolicyPath       string `json:"policy_path,omitempty"`
+	PolicyExists     bool   `json:"policy_exists"`
+	TrustStorePath   string `json:"trust_store_path,omitempty"`
+	TrustStoreStatus string `json:"trust_store_status"`
+	Status           string `json:"status"` // READY | DEGRADED | UNINITIALIZED
+	Details          string `json:"details"`
+}
+
+// SummaryReport wraps overall_status, pillars, and local self_state for `fabrial doctor --summary --json`.
+type SummaryReport struct {
+	Tool          string         `json:"tool"`
+	OverallStatus string         `json:"overall_status"`
+	Pillars       []PillarHealth `json:"pillars"`
+	SelfState     SelfState      `json:"self_state"`
+}
+
+// FormatSummaryJSON serializes a SummaryReport into indented JSON.
+func FormatSummaryJSON(results []PillarHealth, self SelfState) ([]byte, error) {
+	rep := SummaryReport{
+		Tool:          "fabrial",
+		OverallStatus: ComputeOverallStatusWithSelf(results, self),
+		Pillars:       results,
+		SelfState:     self,
+	}
+	return json.MarshalIndent(rep, "", "  ")
+}
+
+// InspectSelfState probes ~/.fabrial permissions, fabrial.sock, fabrial.yaml, and trusted-pillars.json
+// without creating directories or mutating files on disk.
+func InspectSelfState(projectDir string) SelfState {
+	home, err := os.UserHomeDir()
+	state := SelfState{
+		SocketStatus:     "not_created",
+		TrustStoreStatus: "not_created",
+		Status:           "UNINITIALIZED",
+	}
+	if err == nil && home != "" {
+		fabDir := filepath.Join(home, ".fabrial")
+		state.HomeDir = fabDir
+		state.SocketPath = filepath.Join(fabDir, "fabrial.sock")
+		state.TrustStorePath = filepath.Join(fabDir, "trusted-pillars.json")
+
+		if dfi, derr := os.Lstat(fabDir); derr == nil {
+			if dfi.Mode()&os.ModeSymlink != 0 || !dfi.IsDir() || !isOwnedByCurrentUser(dfi) || dfi.Mode().Perm()&0o077 != 0 {
+				state.Status = "DEGRADED"
+				state.Details = fmt.Sprintf("unsafe ~/.fabrial directory permissions, owner, or symlink (%s)", fabDir)
+				return state
+			}
+			state.Status = "READY"
+		} else if !os.IsNotExist(derr) {
+			state.Status = "DEGRADED"
+			state.Details = fmt.Sprintf("unable to inspect ~/.fabrial (%s): %v", fabDir, derr)
+			return state
+		}
+		if sfi, serr := os.Lstat(state.SocketPath); serr == nil {
+			if ok, reason := VerifySocketSecurity(state.SocketPath); !ok {
+				state.SocketStatus = "degraded: " + reason
+				state.Status = "DEGRADED"
+			} else if sfi.Mode()&os.ModeSocket == 0 {
+				state.SocketStatus = "degraded: not a socket"
+				state.Status = "DEGRADED"
+			} else {
+				state.SocketStatus = "present"
+			}
+		} else if !os.IsNotExist(serr) {
+			state.SocketStatus = fmt.Sprintf("degraded: %v", serr)
+			state.Status = "DEGRADED"
+		}
+		if tfi, terr := os.Lstat(state.TrustStorePath); terr == nil {
+			if tfi.Mode()&os.ModeSymlink != 0 || !tfi.Mode().IsRegular() || !isOwnedByCurrentUser(tfi) || tfi.Mode().Perm()&0o077 != 0 {
+				state.TrustStoreStatus = "degraded: unsafe permissions, owner, or symlink"
+				state.Status = "DEGRADED"
+				state.Details = fmt.Sprintf("unsafe %s permissions, owner, or symlink", state.TrustStorePath)
+			} else {
+				state.TrustStoreStatus = "present"
+			}
+		} else if !os.IsNotExist(terr) {
+			state.TrustStoreStatus = fmt.Sprintf("degraded: %v", terr)
+			state.Status = "DEGRADED"
+			state.Details = fmt.Sprintf("unable to inspect %s: %v", state.TrustStorePath, terr)
+		}
+	}
+
+	if strings.TrimSpace(projectDir) == "" {
+		projectDir = "."
+	}
+	if _, fPath, perr := policy.LoadPolicy("", projectDir); perr == nil && fPath != "" {
+		state.PolicyPath = fPath
+		state.PolicyExists = true
+	}
+
+	if state.Details == "" {
+		switch state.Status {
+		case "READY":
+			state.Details = fmt.Sprintf("local state %s verified (socket=%s, trust_store=%s)", state.HomeDir, state.SocketStatus, state.TrustStoreStatus)
+		case "UNINITIALIZED":
+			state.Details = "no ~/.fabrial directory initialized yet (zero-config mode)"
+		}
+	}
+	return state
 }
 
 // ResolveArgusSocketPath returns the canonical user-scoped Argus socket location (~/.argus/argus.sock).

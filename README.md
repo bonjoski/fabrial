@@ -14,7 +14,7 @@
 
 ---
 
-**Fabrial** unifies four specialized, developer-owned security engines—**Airlock**, **Locksmith**, **Aegisbox**, and **Argus**—into an integrated zero-trust runtime designed specifically for autonomous AI coding agents (Claude Code, Cursor, OpenCode, Aider, Devin).
+**Fabrial** unifies all seven public developer-owned security engines—**Airlock**, **Locksmith**, **Aegisbox**, **Argus**, **Conjoiner**, **Soulcaster**, and **Bomhound**—into an integrated zero-trust runtime designed specifically for autonomous AI coding agents (Antigravity, Claude Code, Codex CLI, Cursor, Gemini CLI, Super.Engineering, VS Code).
 
 </div>
 
@@ -33,23 +33,24 @@ git clone https://github.com/bonjoski/fabrial.git
 cd fabrial && make install
 ```
 
-### 2. Verify Your Security Fabric
+### 2. Start Daemons & Verify Your 7-Pillar Security Fabric
 Ensure all local security engines are operating and kernel hooks/sockets are available:
 ```bash
-fabrial doctor
+fabrial daemon start --wait && fabrial doctor --strict --summary
 ```
 ```text
-💎 Fabrial Multi-Pillar Diagnostic Suite
-─────────────────────────────────────────────────────────────────
+💎 Fabrial Universal Security Fabric Diagnostic Suite
+───────────────────────────────────────────────────────────────────────────
 ✅ Airlock      [READY   ] Tier 1 Kernel Sandbox Engine
-   Details: Native kernel boundary active
 ✅ Locksmith    [ONLINE  ] Ephemeral Secret Lease Daemon
-   Details: Active on /Users/user/.locksmith/locksmith.sock
 ✅ Aegisbox     [ONLINE  ] Tier 2 MicroVM Isolation Engine
-   Details: Daemon active on /Users/user/.aegisbox/aegisboxd.sock
 ✅ Argus        [ONLINE  ] SIEM Telemetry & Killswitch Bus
-   Details: Listening on /Users/user/.argus/argus.sock
-─────────────────────────────────────────────────────────────────
+✅ Conjoiner    [READY   ] NIST Agentic IAM Broker & DPoP Gateway
+✅ Soulcaster   [READY   ] Runtime Compiler Attestation & SLSA Provenance
+✅ Bomhound     [READY   ] CycloneDX Legal Attribution & SBOM Engine
+───────────────────────────────────────────────────────────────────────────
+Overall Status: READY
+Self-State: [READY] local state ~/.fabrial verified
 ```
 
 ### 3. Run Sandboxed Agent Commands with Dynamic Multi-Tier Routing
@@ -292,37 +293,40 @@ Flags:
   -q, --quiet              Suppress routing decision banner
 ```
 
-### `fabrial doctor`
-Inspects system prerequisites, kernel sandbox support, resident daemons, daemon sockets (including `~/.aegisbox/aegisboxd.sock`), and optional air-gap hermeticity (`--airgap`):
+### `fabrial doctor` & `fabrial gc`
+Inspects system prerequisites, kernel sandbox support, resident daemons, all 7 public security pillars, local `~/.fabrial` self-state (`--summary`), and optional air-gap hermeticity (`--airgap`):
 
 ```bash
-fabrial doctor [--airgap] [--json] [--fix]
+fabrial doctor [--strict] [--summary] [--airgap] [--fix] [--json]
+fabrial gc [--dry-run] [--json]
 ```
 
 ### `fabrial daemon`
 Manages resident fabric daemons (Locksmith, Argus, Aegisbox):
 
 ```bash
-fabrial daemon [status|start|stop|restart]
+fabrial daemon [status|start|stop|restart] [--wait] [--timeout 10s] [--json]
 ```
 
-### `fabrial integrate` / Super.engineering Integration
-Bootstraps the Bonjoski sovereign security fabric into agentic IDEs like [super.engineering](https://super.engineering). Configures setup verification hooks, background proxy run daemons, and shared slash commands (`/fabrial-doctor`, `/argus-audit`, `/airlock-status`, etc.). Use `--global` to install across all paths and workspaces:
+### `fabrial init --rollback` & `fabrial integrate`
+Preview or apply 7-client IDE MCP/hook integrations (`fabrial init --mcp|--hooks`), roll back `.bak.*` backups (`fabrial init --rollback`), or bootstrap Super.Engineering slash commands (`/stack-doctor`, `/pre-flight`):
 
 ```bash
 # Global installation (applies to ALL workspaces via App Settings):
-fabrial integrate superengineering --global
-# or via script:
-./scripts/install-superengineering.sh --global
+fabrial init --mcp --global --target all --apply
+fabrial init --rollback --global --target all
 
-# Per-repository installation (writes .super.engineering/config.json in target repo):
-fabrial integrate superengineering [path]
-# or via script:
-./scripts/install-superengineering.sh [path]
+# Legacy integration helper:
+fabrial integrate superengineering --global
+fabrial integrate antigravity --global
 ```
 
-### `fabrial version`
-Prints version and status of the unified security fabric.
+### `fabrial explain`, `fabrial completion` & `fabrial version`
+```bash
+fabrial explain <init|check|sandbox|secrets|slopsquat|hooks|trust|receipt|exit-codes> [--json]
+fabrial completion <bash|zsh|fish>
+fabrial version [--json|--short]
+```
 
 ---
 
