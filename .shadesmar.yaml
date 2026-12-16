@@ -1,0 +1,19 @@
+controls:
+  - match: fsconfine.OpenConfinedParentDir
+    badge: fs_confinement
+  - match: fsconfine.EnsureConfinedDir0700
+    badge: fs_confinement
+  - match: fsconfine.WriteConfinedFileAtomic
+    badge: fs_confinement
+  - match: fsconfine.ReadConfinedRegularFile
+    badge: fs_confinement
+  - match: fsconfine.RemoveConfinedFile
+    badge: fs_confinement
+  - match: fsconfine.OpenConfinedAppendFile
+    badge: fs_confinement
+  - match: writeAtomic0600
+    badge: fs_confinement
+  - match: isLocalHost
+    badge: loopback_guard
+  - match: isLocalOrigin
+    badge: loopback_guard
