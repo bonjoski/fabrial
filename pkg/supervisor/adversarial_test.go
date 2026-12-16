@@ -144,3 +144,64 @@ func TestAdversarial_FAB06_SupervisorPIDRecyclingGuard(t *testing.T) {
 		t.Fatalf("FAIL-OPEN (FAB-06): StopService killed unrelated live process %d after PID recycling!", pid)
 	}
 }
+
+func TestAdversarial_Supervisor_ConfinesPIDLogAndSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink test")
+	}
+
+	tmpDir := t.TempDir()
+	victim := filepath.Join(tmpDir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("untouched"), 0600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+
+	// 1. StartProcess refuses symlinked logFile without overwriting victim.
+	if _, _, err := (osExecEngine{}).StartProcess("true", nil, func() string {
+		link := filepath.Join(tmpDir, "daemon.log")
+		if err := os.Symlink(victim, link); err != nil {
+			t.Fatalf("symlink log: %v", err)
+		}
+		return link
+	}()); err == nil {
+		t.Fatal("FAIL-OPEN: StartProcess opened symlinked logFile")
+	}
+	if data, err := os.ReadFile(victim); err != nil || string(data) != "untouched" {
+		t.Fatalf("victim altered via symlinked logFile: %q (%v)", string(data), err)
+	}
+
+	// 2. StopService refuses to unlink symlinked SocketPath.
+	sockLink := filepath.Join(tmpDir, "daemon.sock")
+	if err := os.Symlink(victim, sockLink); err != nil {
+		t.Fatalf("symlink sock: %v", err)
+	}
+	sup := &Supervisor{}
+	_ = sup.StopService(context.Background(), ServiceDef{
+		Name:       "SymlinkSockService",
+		SocketPath: sockLink,
+	})
+	if data, err := os.ReadFile(victim); err != nil || string(data) != "untouched" {
+		t.Fatalf("victim altered via symlinked SocketPath: %q (%v)", string(data), err)
+	}
+	if _, err := os.Lstat(sockLink); err != nil {
+		t.Fatalf("symlinked SocketPath should not be unlinked without check, err=%v", err)
+	}
+
+	// 3. StartService rejects symlinked PID parent directory.
+	realDir := filepath.Join(tmpDir, "real_pid_dir")
+	if err := os.Mkdir(realDir, 0700); err != nil {
+		t.Fatalf("mkdir realDir: %v", err)
+	}
+	symDir := filepath.Join(tmpDir, "sym_pid_dir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("symlink pid dir: %v", err)
+	}
+	st := sup.StartService(context.Background(), ServiceDef{
+		Name:       "Argus",
+		BinaryName: "true",
+		PIDFile:    filepath.Join(symDir, "argus.pid"),
+	})
+	if st.State != StateError {
+		t.Fatalf("FAIL-OPEN: StartService accepted symlinked PID parent directory: %+v", st)
+	}
+}

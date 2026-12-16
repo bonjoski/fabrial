@@ -1,4 +1,4 @@
-# Fabrial (`bonjoski/fabrial` v0.8.2, PUBLIC_OSS)
+# Fabrial (`bonjoski/fabrial` v0.8.3, PUBLIC_OSS)
 
 > Sovereign AI agent security fabric and dynamic multi-tier router coordinating all 7 public security pillars (`airlock`, `aegisbox`, `argus`, `locksmith`, `conjoiner`, `soulcaster`, `bomhound`).
 

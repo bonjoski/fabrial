@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bonjoski/fabrial/internal/fsconfine"
 	"github.com/bonjoski/fabrial/pkg/doctor"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/procident"
@@ -66,17 +67,17 @@ type osExecEngine struct{}
 
 func (osExecEngine) StartProcess(bin string, args []string, logFile string) (int, int64, error) {
 	cmd := exec.Command(bin, args...)
+	var logRoot *os.Root
 	var logF *os.File
 	if logFile != "" {
-		if err := os.MkdirAll(filepath.Dir(logFile), 0700); err != nil {
-			return 0, 0, fmt.Errorf("create log directory: %w", err)
+		root, f, err := fsconfine.OpenConfinedAppendFile(logFile, 0600)
+		if err != nil {
+			return 0, 0, fmt.Errorf("open confined log file: %w", err)
 		}
-		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err == nil {
-			logF = f
-			cmd.Stdout = f
-			cmd.Stderr = f
-		}
+		logRoot = root
+		logF = f
+		cmd.Stdout = f
+		cmd.Stderr = f
 	}
 
 	// Isolate daemon in its own process group (Setpgid: true)
@@ -86,10 +87,16 @@ func (osExecEngine) StartProcess(bin string, args []string, logFile string) (int
 		if logF != nil {
 			_ = logF.Close()
 		}
+		if logRoot != nil {
+			_ = logRoot.Close()
+		}
 		return 0, 0, err
 	}
 	if logF != nil {
 		_ = logF.Close()
+	}
+	if logRoot != nil {
+		_ = logRoot.Close()
 	}
 
 	pid := cmd.Process.Pid
@@ -327,9 +334,11 @@ func (s *Supervisor) StartService(ctx context.Context, def ServiceDef) ServiceSt
 		}
 	}
 
-	// 3. Prepare PID directory and spawn isolated process group via Engine
+	// 3. Prepare PID directory via os.OpenRoot confinement and spawn isolated process group via Engine
 	if def.PIDFile != "" {
-		if mkErr := os.MkdirAll(filepath.Dir(def.PIDFile), 0700); mkErr != nil {
+		if _, mkErr := fsconfine.EnsureConfinedDir0700(filepath.Dir(def.PIDFile), func(fi os.FileInfo) bool {
+			return verifyPIDFileOwnership(fi) == nil
+		}); mkErr != nil {
 			return ServiceStatus{
 				Name:       def.Name,
 				State:      StateError,
@@ -356,10 +365,15 @@ func (s *Supervisor) StartService(ctx context.Context, def ServiceDef) ServiceSt
 		if startNs > 0 {
 			record = fmt.Sprintf("%d:%d", pid, startNs)
 		}
-		if fi, statErr := os.Lstat(def.PIDFile); statErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			// Refuse writing through a symlinked PID file
-		} else {
-			_ = os.WriteFile(def.PIDFile, []byte(record), 0600)
+		if wErr := fsconfine.WriteConfinedFileAtomic(def.PIDFile, []byte(record), 0600); wErr != nil {
+			_ = signalDaemonGroup(pid, true)
+			return ServiceStatus{
+				Name:       def.Name,
+				State:      StateError,
+				Target:     target,
+				BinaryPath: bin,
+				Message:    fmt.Sprintf("Failed to write confined PID file: %v", wErr),
+			}
 		}
 	}
 
@@ -464,21 +478,17 @@ func (s *Supervisor) StopService(_ context.Context, def ServiceDef) ServiceStatu
 			stopped = true
 		}
 
-		if rmErr := os.Remove(def.PIDFile); rmErr != nil && !os.IsNotExist(rmErr) {
+		if rmErr := fsconfine.RemoveConfinedFile(def.PIDFile); rmErr != nil && !os.IsNotExist(rmErr) {
 			// Cleaned or already unlinked
 		}
 	} else if len(def.StopArgs) == 0 {
 		stopped = true
 	}
 
-	// Clean up socket file if present and not a symlink
+	// Clean up socket file if present and not a symlink via os.OpenRoot confinement
 	if def.SocketPath != "" {
-		if fi, err := os.Lstat(def.SocketPath); err == nil {
-			if fi.Mode()&os.ModeSymlink == 0 {
-				if rmErr := os.Remove(def.SocketPath); rmErr != nil && !os.IsNotExist(rmErr) {
-					// Cleaned or already unlinked
-				}
-			}
+		if rmErr := fsconfine.RemoveConfinedFile(def.SocketPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			// Cleaned or already unlinked
 		}
 	}
 
@@ -555,29 +565,17 @@ func readPIDRecord(path string) (int, int64, error) {
 	if path == "" {
 		return 0, 0, nil
 	}
-	fi, err := os.Lstat(path)
+	data, err := fsconfine.ReadConfinedRegularFile(path, 256, func(fi os.FileInfo) error {
+		if runtime.GOOS != "windows" && fi.Mode().Perm()&0022 != 0 {
+			return fmt.Errorf("insecure permissions (%04o) on PID file %s: must not be group/other writable", fi.Mode().Perm(), path)
+		}
+		return verifyPIDFileOwnership(fi)
+	})
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, 0, nil
 		}
-		return 0, 0, fmt.Errorf("failed to stat PID file: %w", err)
-	}
-
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return 0, 0, fmt.Errorf("insecure symlink detected for PID file %s", path)
-	}
-
-	if runtime.GOOS != "windows" && fi.Mode().Perm()&0022 != 0 {
-		return 0, 0, fmt.Errorf("insecure permissions (%04o) on PID file %s: must not be group/other writable", fi.Mode().Perm(), path)
-	}
-
-	if err := verifyPIDFileOwnership(fi); err != nil {
 		return 0, 0, err
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to read PID file: %w", err)
 	}
 
 	raw := strings.TrimSpace(string(data))

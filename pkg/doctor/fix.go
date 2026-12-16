@@ -7,10 +7,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/bonjoski/airlock/pkg/secrets"
+	"github.com/bonjoski/fabrial/internal/fsconfine"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/router"
 )
@@ -52,45 +54,40 @@ func NewFixer(inspector *Inspector, dm DaemonManager, projectDir string) *Fixer 
 	}
 }
 
-// SecureDir0700 ensures dir exists as a real owned directory (never a symlink) with 0700 mode.
+// SecureDir0700 ensures dir exists as a real owned directory (never a symlink) with 0700 mode
+// via os.OpenRoot confinement.
 func SecureDir0700(dir string) (changed bool, err error) {
-	fi, statErr := os.Lstat(dir)
-	if statErr != nil {
-		if !os.IsNotExist(statErr) {
-			return false, fmt.Errorf("lstat %s: %w", dir, statErr)
-		}
-		if mkErr := os.MkdirAll(dir, 0700); mkErr != nil {
-			return false, fmt.Errorf("mkdir %s: %w", dir, mkErr)
-		}
-		return true, nil
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("refusing symlinked directory %s", dir)
-	}
-	if !fi.IsDir() {
-		return false, fmt.Errorf("path %s exists and is not a directory", dir)
-	}
-	if !isOwnedByCurrentUser(fi) {
-		return false, fmt.Errorf("refusing foreign-UID directory %s", dir)
-	}
-	if fi.Mode().Perm()&0077 != 0 {
-		if chErr := os.Chmod(dir, 0700); chErr != nil {
-			return false, fmt.Errorf("chmod 0700 %s: %w", dir, chErr)
-		}
-		return true, nil
-	}
-	return false, nil
+	return fsconfine.EnsureConfinedDir0700(dir, isOwnedByCurrentUser)
 }
 
-// SecureSocket0600 remediates socket permissions to 0600 ONLY after verifying via os.Lstat
+// SecureSocket0600 remediates socket permissions to 0600 ONLY after verifying via os.OpenRoot + Lstat
 // that sockPath is a real Unix domain socket (not a symlink) owned by the current UID.
 func SecureSocket0600(pillar PillarID, sockPath, desc string) (*FixAction, error) {
-	fi, err := os.Lstat(sockPath)
+	clean, parentDir, base, pathErr := fsconfine.ValidateFilePath(sockPath)
+	if pathErr != nil {
+		return nil, pathErr
+	}
+	parentRoot, _, err := fsconfine.OpenConfinedParentDir(parentDir, 0700, false)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("lstat socket %s: %w", sockPath, err)
+		act := &FixAction{
+			Pillar:      pillar,
+			Description: "Refused to access socket inside symlinked or invalid directory",
+			Success:     false,
+			Details:     clean,
+		}
+		return act, fmt.Errorf("confine socket parent %s: %w", clean, err)
+	}
+	defer parentRoot.Close()
+
+	fi, err := parentRoot.Lstat(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("lstat socket %s: %w", clean, err)
 	}
 
 	if fi.Mode()&os.ModeSymlink != 0 {
@@ -98,9 +95,9 @@ func SecureSocket0600(pillar PillarID, sockPath, desc string) (*FixAction, error
 			Pillar:      pillar,
 			Description: "Refused to chmod symlinked socket (symlink attack blocked)",
 			Success:     false,
-			Details:     sockPath,
+			Details:     clean,
 		}
-		return act, fmt.Errorf("refusing symlinked socket %s", sockPath)
+		return act, fmt.Errorf("refusing symlinked socket %s", clean)
 	}
 
 	if !isOwnedByCurrentUser(fi) {
@@ -108,9 +105,9 @@ func SecureSocket0600(pillar PillarID, sockPath, desc string) (*FixAction, error
 			Pillar:      pillar,
 			Description: "Refused to chmod socket owned by foreign UID",
 			Success:     false,
-			Details:     sockPath,
+			Details:     clean,
 		}
-		return act, fmt.Errorf("refusing foreign-UID socket %s", sockPath)
+		return act, fmt.Errorf("refusing foreign-UID socket %s", clean)
 	}
 
 	if fi.Mode()&os.ModeSocket == 0 {
@@ -118,30 +115,33 @@ func SecureSocket0600(pillar PillarID, sockPath, desc string) (*FixAction, error
 			Pillar:      pillar,
 			Description: "Refused to chmod non-socket path",
 			Success:     false,
-			Details:     sockPath,
+			Details:     clean,
 		}
-		return act, fmt.Errorf("refusing non-socket file %s", sockPath)
+		return act, fmt.Errorf("refusing non-socket file %s", clean)
 	}
 
-	if fi.Mode().Perm()&0077 == 0 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0077 == 0 {
+		return nil, nil
+	}
+	if runtime.GOOS == "windows" {
 		return nil, nil
 	}
 
-	if chErr := os.Chmod(sockPath, 0600); chErr != nil {
+	if chErr := parentRoot.Chmod(base, 0600); chErr != nil {
 		act := &FixAction{
 			Pillar:      pillar,
 			Description: "Failed to enforce 0600 permissions on socket",
 			Success:     false,
 			Details:     chErr.Error(),
 		}
-		return act, fmt.Errorf("chmod 0600 %s: %w", sockPath, chErr)
+		return act, fmt.Errorf("chmod 0600 %s: %w", clean, chErr)
 	}
 
 	return &FixAction{
 		Pillar:      pillar,
 		Description: desc,
 		Success:     true,
-		Details:     sockPath,
+		Details:     clean,
 	}, nil
 }
 
@@ -183,18 +183,18 @@ func (f *Fixer) FixPillar(ctx context.Context, pillar PillarID) ([]FixAction, Pi
 			res := f.inspector.resolver().Resolve(p, req)
 			if res.State == pillars.StateRequiredMissing {
 				return []FixAction{
-						{
-							Pillar:      PillarID(p.DisplayName()),
-							Description: fmt.Sprintf("Pinned pillar %s binary missing or mismatched on PATH (fail-closed)", p.DisplayName()),
-							Success:     false,
-							Details:     res.Err.Error(),
-						},
-					}, PillarHealth{
-						Pillar:   PillarID(p.DisplayName()),
-						Status:   StatusOffline,
-						Required: true,
-						Details:  res.Err.Error(),
-					}
+					{
+						Pillar:      PillarID(p.DisplayName()),
+						Description: fmt.Sprintf("Pinned pillar %s binary missing or mismatched on PATH (fail-closed)", p.DisplayName()),
+						Success:     false,
+						Details:     res.Err.Error(),
+					},
+				}, PillarHealth{
+					Pillar:   PillarID(p.DisplayName()),
+					Status:   StatusOffline,
+					Required: true,
+					Details:  res.Err.Error(),
+				}
 			}
 		}
 	}
@@ -260,41 +260,44 @@ func (f *Fixer) fixLocksmith(ctx context.Context) []FixAction {
 	sockSymlink := filepath.Join(lockDir, "locksmith.sock")
 	sockDaemon := filepath.Join(lockDir, "locksmithd.sock")
 
-	// If locksmith.sock is a symlink and locksmithd.sock is a verified owned non-symlink socket, replace safely
-	if lfi, lErr := os.Lstat(sockSymlink); lErr == nil && (lfi.Mode()&os.ModeSymlink != 0) {
-		if dfi, dErr := os.Lstat(sockDaemon); dErr == nil &&
-			(dfi.Mode()&os.ModeSymlink == 0) &&
-			(dfi.Mode()&os.ModeSocket != 0) &&
-			isOwnedByCurrentUser(dfi) {
-			if rmErr := os.Remove(sockSymlink); rmErr == nil {
-				if linkErr := os.Link(sockDaemon, sockSymlink); linkErr == nil {
-					if act, _ := SecureSocket0600(PillarLocksmith, sockSymlink, "Secured hardlinked socket to 0600"); act != nil && !act.Success {
-						actions = append(actions, *act)
+	// Confine symlinked socket replacement strictly inside os.OpenRoot(lockDir).
+	if lockRoot, _, rErr := fsconfine.OpenConfinedParentDir(lockDir, 0700, false); rErr == nil {
+		if lfi, lErr := lockRoot.Lstat("locksmith.sock"); lErr == nil && (lfi.Mode()&os.ModeSymlink != 0) {
+			if dfi, dErr := lockRoot.Lstat("locksmithd.sock"); dErr == nil &&
+				(dfi.Mode()&os.ModeSymlink == 0) &&
+				(dfi.Mode()&os.ModeSocket != 0) &&
+				isOwnedByCurrentUser(dfi) {
+				if rmErr := lockRoot.Remove("locksmith.sock"); rmErr == nil {
+					if linkErr := lockRoot.Link("locksmithd.sock", "locksmith.sock"); linkErr == nil {
+						if act, _ := SecureSocket0600(PillarLocksmith, sockSymlink, "Secured hardlinked socket to 0600"); act != nil && !act.Success {
+							actions = append(actions, *act)
+						} else {
+							actions = append(actions, FixAction{
+								Pillar:      PillarLocksmith,
+								Description: "Replaced insecure symlinked socket with verified hardlink (mode 0600)",
+								Success:     true,
+								Details:     fmt.Sprintf("%s -> %s", sockSymlink, sockDaemon),
+							})
+						}
 					} else {
 						actions = append(actions, FixAction{
 							Pillar:      PillarLocksmith,
-							Description: "Replaced insecure symlinked socket with verified hardlink (mode 0600)",
-							Success:     true,
-							Details:     fmt.Sprintf("%s -> %s", sockSymlink, sockDaemon),
+							Description: "Failed to replace symlinked socket with hardlink",
+							Success:     false,
+							Details:     linkErr.Error(),
 						})
 					}
-				} else {
-					actions = append(actions, FixAction{
-						Pillar:      PillarLocksmith,
-						Description: "Failed to replace symlinked socket with hardlink",
-						Success:     false,
-						Details:     linkErr.Error(),
-					})
 				}
+			} else {
+				actions = append(actions, FixAction{
+					Pillar:      PillarLocksmith,
+					Description: "Refused symlinked Locksmith socket targeting unverified destination",
+					Success:     false,
+					Details:     sockSymlink,
+				})
 			}
-		} else {
-			actions = append(actions, FixAction{
-				Pillar:      PillarLocksmith,
-				Description: "Refused symlinked Locksmith socket targeting unverified destination",
-				Success:     false,
-				Details:     sockSymlink,
-			})
 		}
+		_ = lockRoot.Close()
 	}
 
 	if act, _ := SecureSocket0600(PillarLocksmith, sockDaemon, "Fixed daemon socket permissions to 0600"); act != nil {
@@ -393,7 +396,7 @@ func (f *Fixer) fixAegisbox(ctx context.Context) []FixAction {
 			} else {
 				details := sock
 				logPath := filepath.Join(aegisDir, "aegisboxd.log")
-				if data, lErr := os.ReadFile(logPath); lErr == nil && len(data) > 0 {
+				if data, lErr := fsconfine.ReadConfinedRegularFile(logPath, 1<<20, nil); lErr == nil && len(data) > 0 {
 					lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 					if len(lines) > 0 {
 						details = fmt.Sprintf("%s (log: %s)", sock, lines[len(lines)-1])
