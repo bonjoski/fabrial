@@ -571,7 +571,7 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 	})
 
 	t.Run("DoctorSummaryJSON", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		setTestHome(t, t.TempDir())
 		restore := pillars.SetDefaultLookup(pillars.LookupInPATH(t.TempDir()))
 		defer restore()
 
@@ -590,7 +590,7 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 	})
 
 	t.Run("RunDryRunJSON_SessionAndDaemonJSON", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		setTestHome(t, t.TempDir())
 		var stdout, stderr bytes.Buffer
 
 		if code := runExec([]string{"--dry-run", "--json", "--", "gofmt", "-w", "."}, &stdout, &stderr); code != 0 {
@@ -635,7 +635,7 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 		workDir := t.TempDir()
 		binDir := t.TempDir()
 		createFakePillarBin(t, binDir, "mcp-conjoiner-proxy")
-		t.Setenv("HOME", tmpHome)
+		setTestHome(t, tmpHome)
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		claudePath := filepath.Join(workDir, ".mcp.json")
@@ -706,7 +706,7 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 		}
 
 		tmpHome := t.TempDir()
-		t.Setenv("HOME", tmpHome)
+		setTestHome(t, tmpHome)
 		fabDir := filepath.Join(tmpHome, ".fabrial")
 		if err := os.MkdirAll(fabDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -738,7 +738,7 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 
 		// Symlinked ~/.fabrial must fail closed on gc without touching targets.
 		symHome := t.TempDir()
-		t.Setenv("HOME", symHome)
+		setTestHome(t, symHome)
 		symTarget := filepath.Join(symHome, "outside")
 		_ = os.MkdirAll(symTarget, 0o700)
 		_ = os.Symlink(symTarget, filepath.Join(symHome, ".fabrial"))
@@ -751,7 +751,7 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 
 	t.Run("FailClosedGuards_SymlinkTrustStoreAndConflictingFlags", func(t *testing.T) {
 		tmpHome := t.TempDir()
-		t.Setenv("HOME", tmpHome)
+		setTestHome(t, tmpHome)
 		fabDir := filepath.Join(tmpHome, ".fabrial")
 		if err := os.MkdirAll(fabDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -799,4 +799,10 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 			t.Fatalf("expected session begin --ttl bogus to return 2, got %d", code)
 		}
 	})
+}
+
+func setTestHome(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 }
