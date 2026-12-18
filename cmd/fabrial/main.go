@@ -1,3 +1,5 @@
+//go:debug tlskex=no256ecc
+
 // Command fabrial is the unified orchestrator for the Sovereign AI Agent Security Fabric:
 // Airlock (sandbox), Locksmith (secrets), Aegisbox (microVM), and Argus (telemetry).
 package main

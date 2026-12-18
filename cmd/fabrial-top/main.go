@@ -1,3 +1,5 @@
+//go:debug tlskex=no256ecc
+
 // Command fabrial-top is the decoupled, zero-hop-tax local multi-agent workstation
 // mission control TUI companion binary for Fabrial (RFC-2026-11-25-63).
 package main
