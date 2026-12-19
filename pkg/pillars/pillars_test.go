@@ -370,3 +370,118 @@ func TestVerifyPinnedDigest_MixedSHA512AndSHA256AndDuplicateKeys(t *testing.T) {
 		t.Fatal("expected legacy SHA-256 pin to be rejected under FABRIAL_CNSA2_STRICT=1")
 	}
 }
+
+func TestAll14PublicPillarsRegistered(t *testing.T) {
+	cases := []struct {
+		pillar  Pillar
+		name    string
+		display string
+		module  string
+	}{
+		{Airlock, "airlock", "Airlock", "github.com/bonjoski/airlock"},
+		{Aegisbox, "aegisbox", "Aegisbox", "github.com/bonjoski/aegisbox"},
+		{Argus, "argus", "Argus", "github.com/bonjoski/argus"},
+		{Locksmith, "locksmith", "Locksmith", "github.com/bonjoski/locksmith/v2"},
+		{Conjoiner, "conjoiner", "Conjoiner", "github.com/bonjoski/conjoiner"},
+		{Soulcaster, "soulcaster", "Soulcaster", "github.com/bonjoski/soulcaster"},
+		{Bomhound, "bomhound", "Bomhound", "github.com/bonjoski/bomhound"},
+		{Coppermind, "coppermind", "Coppermind", "github.com/bonjoski/coppermind"},
+		{Tinmind, "tinmind", "Tinmind", "github.com/bonjoski/tinmind"},
+		{Oathgate, "oathgate", "Oathgate", "github.com/bonjoski/oathgate"},
+		{Ardent, "ardent", "Ardent", "github.com/bonjoski/ardent"},
+		{Shadesmar, "shadesmar", "Shadesmar", "github.com/bonjoski/shadesmar"},
+		{Dustbringer, "dustbringer", "Dustbringer", "github.com/bonjoski/dustbringer"},
+		{Fabrial, "fabrial", "Fabrial", "github.com/bonjoski/fabrial"},
+	}
+	if len(cases) != 14 {
+		t.Fatalf("expected 14 public pillars, got %d", len(cases))
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := IsKnownPillar(tc.name); !ok || got != tc.pillar {
+				t.Fatalf("IsKnownPillar(%q) = (%q, %v), want (%q, true)", tc.name, got, ok, tc.pillar)
+			}
+			if got, ok := IsKnownPillar(strings.ToUpper(tc.name)); !ok || got != tc.pillar {
+				t.Fatalf("IsKnownPillar(%q) = (%q, %v), want (%q, true)", strings.ToUpper(tc.name), got, ok, tc.pillar)
+			}
+			if got := tc.pillar.DisplayName(); got != tc.display {
+				t.Fatalf("DisplayName() = %q, want %q", got, tc.display)
+			}
+			ident, ok := KnownBinaryIdentity(tc.name)
+			if !ok {
+				t.Fatalf("KnownBinaryIdentity(%q) returned ok=false", tc.name)
+			}
+			if ident.BinaryName != tc.name {
+				t.Fatalf("KnownBinaryIdentity(%q).BinaryName = %q, want %q", tc.name, ident.BinaryName, tc.name)
+			}
+			foundMod := false
+			for _, m := range ident.AllowedModules {
+				if m == tc.module {
+					foundMod = true
+					break
+				}
+			}
+			if !foundMod {
+				t.Fatalf("KnownBinaryIdentity(%q).AllowedModules = %v, missing %q", tc.name, ident.AllowedModules, tc.module)
+			}
+		})
+	}
+}
+
+func TestResolve_ArdentShadesmarDustbringerWithBuildInfoAndPinning(t *testing.T) {
+	dir := t.TempDir()
+	binDir := t.TempDir()
+	storePath := filepath.Join(t.TempDir(), ".fabrial", "trusted-pillars.json")
+
+	tools := []struct {
+		pillar Pillar
+		name   string
+		mod    string
+	}{
+		{Ardent, "ardent", "github.com/bonjoski/ardent"},
+		{Shadesmar, "shadesmar", "github.com/bonjoski/shadesmar"},
+		{Dustbringer, "dustbringer", "github.com/bonjoski/dustbringer"},
+	}
+
+	digests := make(map[string]string, len(tools))
+	for _, tc := range tools {
+		srcBin, err := buildRealGoFixture(dir, tc.mod, "cmd/"+tc.name, tc.name, "genuine")
+		if err != nil {
+			t.Fatalf("build fixture %s: %v", tc.name, err)
+		}
+		installedPath := installFixtureCopy(t, srcBin, binDir, tc.name)
+
+		r := &Resolver{Lookup: LookupInPATH(binDir), DisableTrustStore: true}
+		res := r.Resolve(tc.pillar, Requirements{})
+		if res.State != StateInstalled || !res.IsActive() {
+			t.Fatalf("%s: expected StateInstalled, got %+v", tc.name, res)
+		}
+		if res.BinaryPath != installedPath {
+			t.Fatalf("%s: BinaryPath=%q, want %q", tc.name, res.BinaryPath, installedPath)
+		}
+		if res.ModulePath != tc.mod {
+			t.Fatalf("%s: ModulePath=%q, want %q", tc.name, res.ModulePath, tc.mod)
+		}
+
+		trusted, err := TrustPillar(tc.name, storePath, LookupInPATH(binDir))
+		if err != nil {
+			t.Fatalf("TrustPillar(%s): %v", tc.name, err)
+		}
+		if !IsValidSHA512Hex(trusted.SHA512) {
+			t.Fatalf("%s: expected valid SHA-512 pin, got %q", tc.name, trusted.SHA512)
+		}
+		digests[tc.name] = trusted.SHA512
+	}
+
+	r := &Resolver{Lookup: LookupInPATH(binDir), TrustStorePath: storePath}
+	req := Requirements{StrictPillarPinning: true, PillarDigests: digests}
+	if err := r.EnforceRequired(req); err != nil {
+		t.Fatalf("EnforceRequired failed for ardent/shadesmar/dustbringer: %v", err)
+	}
+	for _, tc := range tools {
+		res := r.Resolve(tc.pillar, req)
+		if res.State != StateInstalled || res.SHA512 != digests[tc.name] {
+			t.Fatalf("%s: expected StateInstalled with pinned SHA-512, got %+v", tc.name, res)
+		}
+	}
+}

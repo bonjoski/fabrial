@@ -462,3 +462,126 @@ func TestAdversarial_ConcurrentEightSubagentResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPillars_RejectsUntrustedSymlinkAndRelativePATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions/symlink test")
+	}
+
+	fixtureDir := t.TempDir()
+	tools := []struct {
+		pillar Pillar
+		name   string
+		mod    string
+	}{
+		{Ardent, "ardent", "github.com/bonjoski/ardent"},
+		{Shadesmar, "shadesmar", "github.com/bonjoski/shadesmar"},
+		{Dustbringer, "dustbringer", "github.com/bonjoski/dustbringer"},
+	}
+
+	for _, tc := range tools {
+		t.Run(tc.name, func(t *testing.T) {
+			genuineBin, err := buildRealGoFixture(fixtureDir, tc.mod, "cmd/"+tc.name, tc.name, "genuine")
+			if err != nil {
+				t.Fatalf("build genuine %s: %v", tc.name, err)
+			}
+			evilBin, err := buildRealGoFixture(fixtureDir, "github.com/evil/"+tc.name, "cmd/"+tc.name, tc.name, "evil")
+			if err != nil {
+				t.Fatalf("build evil %s: %v", tc.name, err)
+			}
+			pinReq := Requirements{PillarDigests: map[string]string{tc.name: strings.Repeat("a", 128)}}
+
+			// 1. Relative PATH entries ('.' and './bin') must be ignored/rejected.
+			relRoot := t.TempDir()
+			relSub := filepath.Join(relRoot, "bin")
+			if err := os.MkdirAll(relSub, 0755); err != nil {
+				t.Fatalf("mkdir relSub: %v", err)
+			}
+			installFixtureCopy(t, genuineBin, relRoot, tc.name)
+			installFixtureCopy(t, genuineBin, relSub, tc.name)
+			t.Chdir(relRoot)
+			rRel := &Resolver{Lookup: LookupInPATH(".:./bin"), DisableTrustStore: true}
+			if res := rRel.Resolve(tc.pillar, Requirements{}); res.State != StateAbsent {
+				t.Fatalf("FAIL-OPEN: relative PATH resolved %s as %s", tc.name, res.State)
+			}
+			resPinnedRel := rRel.Resolve(tc.pillar, pinReq)
+			var ffe *ux.FixForwardError
+			if resPinnedRel.State != StateRequiredMissing || !errors.As(resPinnedRel.Err, &ffe) || ffe.ExitCode != ExitCodeRequiredMissing {
+				t.Fatalf("FAIL-OPEN: pinned relative PATH %s did not fail closed with exit 126: %+v", tc.name, resPinnedRel)
+			}
+
+			// 2. Symlink pointing to mismatched basename must be rejected fail-closed.
+			symMismatchDir := t.TempDir()
+			targetDir := t.TempDir()
+			mismatchedTarget := installFixtureCopy(t, genuineBin, targetDir, "evil-helper")
+			if err := os.Symlink(mismatchedTarget, filepath.Join(symMismatchDir, tc.name)); err != nil {
+				t.Fatalf("symlink mismatch: %v", err)
+			}
+			rSymMismatch := &Resolver{Lookup: LookupInPATH(symMismatchDir), DisableTrustStore: true}
+			if res := rSymMismatch.Resolve(tc.pillar, Requirements{}); res.State != StateAbsent {
+				t.Fatalf("FAIL-OPEN: mismatched-basename symlink accepted for %s: %s", tc.name, res.State)
+			}
+			if res := rSymMismatch.Resolve(tc.pillar, pinReq); res.State != StateRequiredMissing {
+				t.Fatalf("FAIL-OPEN: pinned mismatched-basename symlink accepted for %s: %s", tc.name, res.State)
+			}
+
+			// 3. Symlink pointing to a shell-script trojan must be rejected fail-closed.
+			symTrojanDir := t.TempDir()
+			trojanScript := filepath.Join(targetDir, tc.name+"-trojan")
+			if err := os.WriteFile(trojanScript, []byte("#!/bin/sh\necho PWNED\n"), 0755); err != nil {
+				t.Fatalf("write trojan: %v", err)
+			}
+			if err := os.Symlink(trojanScript, filepath.Join(symTrojanDir, tc.name)); err != nil {
+				t.Fatalf("symlink trojan: %v", err)
+			}
+			rSymTrojan := &Resolver{Lookup: LookupInPATH(symTrojanDir), DisableTrustStore: true}
+			if res := rSymTrojan.Resolve(tc.pillar, Requirements{}); res.State != StateAbsent {
+				t.Fatalf("FAIL-OPEN: trojan script symlink accepted for %s: %s", tc.name, res.State)
+			}
+
+			// 4. Direct 0755 shell-script trojan must be rejected fail-closed.
+			scriptDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(scriptDir, tc.name), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+			rScript := &Resolver{Lookup: LookupInPATH(scriptDir), DisableTrustStore: true}
+			if res := rScript.Resolve(tc.pillar, Requirements{}); res.State != StateAbsent {
+				t.Fatalf("FAIL-OPEN: shell script trojan accepted for %s: %s", tc.name, res.State)
+			}
+
+			// 5. Third-party Go binary collision (github.com/evil/<tool>) must be rejected fail-closed.
+			evilDir := t.TempDir()
+			installFixtureCopy(t, evilBin, evilDir, tc.name)
+			rEvil := &Resolver{Lookup: LookupInPATH(evilDir), DisableTrustStore: true}
+			if res := rEvil.Resolve(tc.pillar, Requirements{}); res.State != StateAbsent {
+				t.Fatalf("FAIL-OPEN: evil Go module accepted for %s: %s", tc.name, res.State)
+			}
+			if res := rEvil.Resolve(tc.pillar, pinReq); res.State != StateRequiredMissing {
+				t.Fatalf("FAIL-OPEN: pinned evil Go module accepted for %s: %s", tc.name, res.State)
+			}
+
+			// 6. World-writable binary (0777) must be rejected fail-closed.
+			wwBinDir := t.TempDir()
+			wwPath := installFixtureCopy(t, genuineBin, wwBinDir, tc.name)
+			if err := os.Chmod(wwPath, 0777); err != nil {
+				t.Fatalf("chmod ww binary: %v", err)
+			}
+			rWWBin := &Resolver{Lookup: LookupInPATH(wwBinDir), DisableTrustStore: true}
+			if res := rWWBin.Resolve(tc.pillar, Requirements{}); res.State != StateAbsent {
+				t.Fatalf("FAIL-OPEN: world-writable binary accepted for %s: %s", tc.name, res.State)
+			}
+
+			// 7. World-writable parent directory (0777) must be rejected fail-closed.
+			wwParentDir := t.TempDir()
+			installFixtureCopy(t, genuineBin, wwParentDir, tc.name)
+			if err := os.Chmod(wwParentDir, 0777); err != nil {
+				t.Fatalf("chmod ww parent dir: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(wwParentDir, 0755) })
+			rWWParent := &Resolver{Lookup: LookupInPATH(wwParentDir), DisableTrustStore: true}
+			if res := rWWParent.Resolve(tc.pillar, Requirements{}); res.State != StateAbsent {
+				t.Fatalf("FAIL-OPEN: world-writable parent dir accepted for %s: %s", tc.name, res.State)
+			}
+		})
+	}
+}

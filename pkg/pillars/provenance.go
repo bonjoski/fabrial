@@ -67,6 +67,18 @@ var knownBonjoskiBinaries = map[string]BinaryIdentity{
 		BinaryName:     "oathgate",
 		AllowedModules: []string{"github.com/bonjoski/oathgate"},
 	},
+	"ardent": {
+		BinaryName:     "ardent",
+		AllowedModules: []string{"github.com/bonjoski/ardent"},
+	},
+	"shadesmar": {
+		BinaryName:     "shadesmar",
+		AllowedModules: []string{"github.com/bonjoski/shadesmar"},
+	},
+	"dustbringer": {
+		BinaryName:     "dustbringer",
+		AllowedModules: []string{"github.com/bonjoski/dustbringer"},
+	},
 }
 
 // KnownBinaryIdentity returns the expected Go module provenance for a bonjoski binary.

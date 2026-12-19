@@ -20,17 +20,20 @@ import (
 type Pillar string
 
 const (
-	Airlock    Pillar = "airlock"
-	Aegisbox   Pillar = "aegisbox"
-	Argus      Pillar = "argus"
-	Locksmith  Pillar = "locksmith"
-	Conjoiner  Pillar = "conjoiner"
-	Soulcaster Pillar = "soulcaster"
-	Bomhound   Pillar = "bomhound"
-	Coppermind Pillar = "coppermind"
-	Tinmind    Pillar = "tinmind"
-	Oathgate   Pillar = "oathgate"
-	Fabrial    Pillar = "fabrial"
+	Airlock     Pillar = "airlock"
+	Aegisbox    Pillar = "aegisbox"
+	Argus       Pillar = "argus"
+	Locksmith   Pillar = "locksmith"
+	Conjoiner   Pillar = "conjoiner"
+	Soulcaster  Pillar = "soulcaster"
+	Bomhound    Pillar = "bomhound"
+	Coppermind  Pillar = "coppermind"
+	Tinmind     Pillar = "tinmind"
+	Oathgate    Pillar = "oathgate"
+	Ardent      Pillar = "ardent"
+	Shadesmar   Pillar = "shadesmar"
+	Dustbringer Pillar = "dustbringer"
+	Fabrial     Pillar = "fabrial"
 )
 
 // DiscoveryState represents the resolved verification state of a pillar binary.
@@ -117,6 +120,12 @@ func (p Pillar) DisplayName() string {
 		return "Tinmind"
 	case Oathgate:
 		return "Oathgate"
+	case Ardent:
+		return "Ardent"
+	case Shadesmar:
+		return "Shadesmar"
+	case Dustbringer:
+		return "Dustbringer"
 	case Fabrial:
 		return "Fabrial"
 	default:

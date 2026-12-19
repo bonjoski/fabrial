@@ -553,14 +553,14 @@ func TestFabrial_V082ContractsLifecycleRollbackGCAndCompletions(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
 			t.Fatalf("invalid version json: %v (%q)", err, stdout.String())
 		}
-		if out["version"] != "0.8.4" || out["go_version"] == "" || out["os_arch"] != runtime.GOOS+"/"+runtime.GOARCH {
+		if out["version"] != "0.8.5" || out["go_version"] == "" || out["os_arch"] != runtime.GOOS+"/"+runtime.GOARCH {
 			t.Fatalf("unexpected version --json: %+v", out)
 		}
 
 		stdout.Reset()
 		stderr.Reset()
-		if code := runVersion([]string{"--short"}, &stdout, &stderr); code != 0 || strings.TrimSpace(stdout.String()) != "v0.8.4" {
-			t.Fatalf("version --short = %q (code=%d), want v0.8.4", stdout.String(), code)
+		if code := runVersion([]string{"--short"}, &stdout, &stderr); code != 0 || strings.TrimSpace(stdout.String()) != "v0.8.5" {
+			t.Fatalf("version --short = %q (code=%d), want v0.8.5", stdout.String(), code)
 		}
 
 		stdout.Reset()

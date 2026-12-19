@@ -64,18 +64,21 @@ var (
 	fixForwardCodeRe = regexp.MustCompile(`^[A-Z0-9_]+$`)
 
 	validTools = map[string]struct{}{
-		"coppermind": {},
-		"argus":      {},
-		"airlock":    {},
-		"locksmith":  {},
-		"aegisbox":   {},
-		"soulcaster": {},
-		"bomhound":   {},
-		"conjoiner":  {},
-		"tinmind":    {},
-		"oathgate":   {},
-		"flightdeck": {},
-		"fabrial":    {},
+		"coppermind":  {},
+		"argus":       {},
+		"airlock":     {},
+		"locksmith":   {},
+		"aegisbox":    {},
+		"soulcaster":  {},
+		"bomhound":    {},
+		"conjoiner":   {},
+		"tinmind":     {},
+		"oathgate":    {},
+		"ardent":      {},
+		"shadesmar":   {},
+		"dustbringer": {},
+		"flightdeck":  {},
+		"fabrial":     {},
 	}
 
 	validStages = map[string]struct{}{

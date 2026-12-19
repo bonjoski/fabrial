@@ -106,6 +106,9 @@ var canonicalAirgapTools = []airgapToolSpec{
 	{Tool: "soulcaster", OfflineArgs: []string{"--version"}},
 	{Tool: "tinmind", OfflineArgs: []string{"version"}},
 	{Tool: "oathgate", OfflineArgs: []string{"version"}},
+	{Tool: "ardent", OfflineArgs: []string{"version"}},
+	{Tool: "shadesmar", OfflineArgs: []string{"version"}},
+	{Tool: "dustbringer", OfflineArgs: []string{"version"}},
 }
 
 // limitedBuffer caps memory captured from child stdout/stderr streams.
