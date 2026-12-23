@@ -268,6 +268,38 @@ tier2:
     - "*.py"
 ```
 
+# 4. Run multi-pillar diagnostics including EPVP validation status
+fabrial doctor --json
+```
+
+---
+
+## 🧩 Delegated Policy Validation (`EPVP 1.0`) & 14 Public Pillars
+
+Fabrial decouples tool-owned policy configuration from the router via the **Project Policy Manifest Specification (`PPMS v1`)** and the **Ecosystem Policy Validation Protocol (`EPVP 1.0`)** across all **14 public provenance-pinned pillars** in `pkg/pillars`:
+
+- **Core Isolation, Secrets & Supply Chain (8):** `fabrial`, `airlock`, `aegisbox`, `argus`, `locksmith`, `conjoiner`, `soulcaster`, `bomhound`
+- **Memory, Observability, Time-Travel & Verification (6):** `coppermind`, `tinmind`, `oathgate`, `ardent`, `shadesmar`, `dustbringer`
+
+### How EPVP 1.0 Works (`0.00ms` Hot-Path Hop Tax)
+1. **Opaque `policies:` Blocks (`fabrial.yaml` v2):** Each tool owns its own schema (`<tool> policy manifest --json`). Fabrial stores downstream blocks as opaque `json.RawMessage` without hardcoding downstream structs.
+2. **Out-of-Band Validation (`<tool> policy validate --stdin`):** During `fabrial policy validate`, `fabrial session begin`, or `fabrial doctor`, Fabrial resolves each binary via 3-layer `pkg/pillars` provenance (`debug/buildinfo`, UID/symlink hygiene, `fabrial trust` SHA-512 pins), bounds fan-out to `DefaultEPVPMaxWorkers = 4` (`1500ms` timeout, `64 KiB` stdin cap), and caches valid digests for `15m` inside `os.OpenRoot`-confined `~/.fabrial/cache/epvp/`.
+3. **Zero-Hop-Tax Runtime Handoff:** On `fabrial run` / `fabrial exec`, Fabrial spawns **0** validator subprocesses and injects pre-validated policy blocks via ambient `BONJOSKI_POLICY_<TOOL>` environment variables (`<=64 KiB`, `0.00ms` startup read). Unset env vars preserve standalone defaults; malformed or oversized env vars fail closed.
+
+```bash
+# Inspect any public pillar's PPMS v1 schema
+oathgate policy manifest --json
+
+# Validate all configured policies: blocks in fabrial.yaml out-of-band
+fabrial policy validate --json --no-cache
+
+# Test a single tool directly via EPVP 1.0 stdin
+printf '{"protocol_version":"1.0","tool":"shadesmar","policy":{"loopback_only":true,"allow_remote_bind":false}}' \
+  | shadesmar policy validate --stdin
+```
+
+See [`docs/use-cases/10-delegated-policy-validation-epvp.md`](docs/use-cases/10-delegated-policy-validation-epvp.md) for full `fabrial.yaml` v2 examples and fail-closed `optional: true` semantics.
+
 ---
 
 ## 📖 CLI Reference
