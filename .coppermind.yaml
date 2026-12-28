@@ -6,3 +6,4 @@ paths:
   pkg/receipt: bonjoski/fabrial/receipt
   pkg/policy: bonjoski/fabrial/policy
   pkg/topui: bonjoski/fabrial/topui
+require_test_proof: true
