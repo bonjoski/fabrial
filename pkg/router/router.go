@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/airlock/pkg/bridge"
+	"github.com/bonjoski/fabrial/pkg/epvp"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/policy"
 	"github.com/bonjoski/fabrial/pkg/procident"
@@ -69,19 +70,24 @@ type ExecutionOptions struct {
 	Stdout         io.Writer
 	Stderr         io.Writer
 	PillarResolver *pillars.Resolver
+	FabrialPolicy  *epvp.Policy
 }
 
 // Decision represents the dynamic routing choice made by the fabric router.
 type Decision struct {
-	Tier        policy.Tier
-	Engine      string
-	BinaryPath  string
-	ExecArgs    []string
-	InjectedEnv []string
-	Reason      string
-	Command     []string
-	Options     *ExecutionOptions
-	PolicyFile  string
+	Tier                policy.Tier
+	Engine              string
+	BinaryPath          string
+	ExecArgs            []string
+	InjectedEnv         []string
+	Warnings            []string
+	Reason              string
+	Command             []string
+	Options             *ExecutionOptions
+	PolicyFile          string
+	PolicyMode          string // "signed" | "standalone"
+	TrustedWorkload     bool
+	SandboxPolicyEnvVar string
 }
 
 // ParseArgs parses command line arguments into ExecutionOptions and command arguments.
@@ -641,12 +647,86 @@ func Route(opts *ExecutionOptions, cmdArgs []string) (*Decision, error) {
 	var matchReason string
 	var policyFile string
 
-	// 2. Discover and evaluate repository-level fabrial.yaml policy
+	// 2. Discover and evaluate repository-level fabrial.yaml policy, then overlay verified signed cache.
 	pol, fPath, err := policy.LoadPolicy(opts.PolicyPath, opts.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load fabrial policy: %w", err)
 	}
 	policyFile = fPath
+
+	effRes, err := ResolveEffectivePolicies(pol)
+	if err != nil {
+		return nil, err
+	}
+	pol = effRes.Policy
+
+	var mergeWarnings []string
+	if effRes.MergeReport != nil && len(effRes.MergeReport.Warnings) > 0 {
+		mergeWarnings = append(mergeWarnings, effRes.MergeReport.Warnings...)
+		if !opts.Quiet && opts.Stderr != nil {
+			for _, w := range mergeWarnings {
+				fmt.Fprintf(opts.Stderr, "fabrial: warning: %s\n", ux.SanitizeSingleLine(w))
+			}
+		}
+	}
+
+	fabPol, err := resolveEffectiveFabrialPolicy(opts, effRes)
+	if err != nil {
+		return nil, err
+	}
+	mandatesAegisbox := false
+	if fabPol != nil {
+		if fabPol.DefaultTier == "aegisbox" {
+			if opts.TierOverride == policy.Tier1 {
+				return nil, PolicyBlockError(
+					"FABRIAL_POLICY_BLOCK",
+					"[POLICY_BLOCK] BONJOSKI_POLICY_FABRIAL mandates default_tier=aegisbox; --tier 1 downgrade rejected",
+					"fabrial run --tier 2 -- <command>",
+					"Startup policy enforces Tier 2 hardware isolation and forbids downgrading to Tier 1.",
+				)
+			}
+			pol.DefaultTier = policy.Tier2
+			if pol.Routing != nil {
+				pol.Routing.DefaultTier = policy.Tier2
+			}
+		}
+		for prefix, reqTier := range fabPol.RequiredTiers {
+			if reqTier == "aegisbox" && commandMatchesPrefix(cmdArgs, prefix) {
+				mandatesAegisbox = true
+				if opts.TierOverride == policy.Tier1 {
+					return nil, PolicyBlockError(
+						"FABRIAL_POLICY_BLOCK",
+						fmt.Sprintf("[POLICY_BLOCK] required_tiers mandates aegisbox for %q; --tier 1 downgrade rejected", ux.SanitizeSingleLine(prefix)),
+						"fabrial run --tier 2 -- <command>",
+						"Effective Fabrial policy requires Tier 2 microVM isolation for this command prefix.",
+					)
+				}
+				pol.Rules = append([]policy.Rule{{
+					Name:     "policy-required-tier",
+					Tier:     policy.Tier2,
+					Tools:    []string{prefix},
+					Patterns: []string{prefix, prefix + " *"},
+				}}, pol.Rules...)
+			}
+		}
+		if fabPol.EscalateShellBuiltins && isShellBuiltinCommand(cmdArgs) {
+			mandatesAegisbox = true
+			if opts.TierOverride == policy.Tier1 {
+				return nil, PolicyBlockError(
+					"FABRIAL_POLICY_BLOCK",
+					"[POLICY_BLOCK] escalate_shell_builtins=true mandates Tier 2 microVM for shell invocation; --tier 1 rejected",
+					"fabrial run --tier 2 -- <command>",
+					"Effective Fabrial policy escalates shell builtins to Tier 2 hardware isolation.",
+				)
+			}
+			pol.Rules = append([]policy.Rule{{
+				Name:     "policy-escalate-shell-builtins",
+				Tier:     policy.Tier2,
+				Tools:    []string{"sh", "bash", "zsh", "dash", "ksh", "fish", "eval"},
+				Patterns: []string{"sh *", "bash *", "zsh *", "dash *", "ksh *", "fish *"},
+			}}, pol.Rules...)
+		}
+	}
 
 	// CLI override takes highest precedence
 	if opts.TierOverride != policy.TierUnknown {
@@ -654,11 +734,23 @@ func Route(opts *ExecutionOptions, cmdArgs []string) (*Decision, error) {
 		matchReason = fmt.Sprintf("explicit CLI tier override (%s)", selectedTier.String())
 	} else {
 		selectedTier, matchReason = pol.Match(cmdArgs)
+		if fabPol != nil && fabPol.DefaultTier == "aegisbox" && selectedTier == policy.Tier2 {
+			mandatesAegisbox = true
+		}
 
 		// Airgap confinement guarantee:
 		// If --airgap was requested and policy matched Tier 2, route to Tier 1 where Airlock's
-		// kernel sandbox enforces 100% offline network airgap, preventing isolation inversion.
+		// kernel sandbox enforces 100% offline network airgap — UNLESS effective Fabrial policy
+		// explicitly mandates Tier 2 (aegisbox), in which case fail closed to prevent policy downgrade.
 		if opts.Airgap && selectedTier == policy.Tier2 {
+			if mandatesAegisbox {
+				return nil, PolicyBlockError(
+					"FABRIAL_POLICY_BLOCK",
+					"[POLICY_BLOCK] effective policy mandates Tier 2 (aegisbox); --airgap cannot downgrade to Tier 1",
+					"fabrial run --tier 2 -- <command>",
+					"Effective Fabrial policy forbids downgrading mandatory Tier 2 workloads to Tier 1.",
+				)
+			}
 			selectedTier = policy.Tier1
 			matchReason = "airgap requested: routed to Tier 1 kernel sandbox to guarantee offline isolation (preventing Tier 2 network egress)"
 		} else if !opts.Airgap && selectedTier == policy.Tier1 {
@@ -708,6 +800,17 @@ func Route(opts *ExecutionOptions, cmdArgs []string) (*Decision, error) {
 	pillarReq := pillars.RequirementsFromPolicy(pol)
 	if err := pillarResolver.EnforceRequired(pillarReq); err != nil {
 		return nil, err
+	}
+
+	trustedCLI, trustedBinPath := isTrustedEcosystemCLI(cmdArgs, pillarResolver, pillarReq)
+	if needsAttest {
+		trustedCLI = false
+	}
+	if trustedCLI && trustedBinPath != "" {
+		pinnedArgs := make([]string, len(effectiveCmdArgs))
+		copy(pinnedArgs, effectiveCmdArgs)
+		pinnedArgs[0] = trustedBinPath
+		effectiveCmdArgs = pinnedArgs
 	}
 
 	var injectedEnv []string
@@ -776,21 +879,32 @@ func Route(opts *ExecutionOptions, cmdArgs []string) (*Decision, error) {
 		return nil, fmt.Errorf("unsupported tier: %v", selectedTier)
 	}
 
-	// Zero-hop-tax ambient handoff of pre-validated opaque downstream policy blocks (EPVP v1).
-	if pol != nil && len(pol.Policies) > 0 {
-		injectedEnv = append(injectedEnv, pol.EnvBindings()...)
+	// Zero-hop-tax ambient handoff of authoritative opaque downstream policy blocks (EPVP v1).
+	// Trusted ecosystem CLIs receive full BONJOSKI_POLICY_* bindings; untrusted workloads routed
+	// through airlock/aegisbox receive only the sandbox's own BONJOSKI_POLICY_<SANDBOX> binding.
+	sandboxEnvVar := "BONJOSKI_POLICY_" + strings.ToUpper(targetEngine)
+	if len(effRes.EnvBindings) > 0 {
+		if trustedCLI {
+			injectedEnv = append(injectedEnv, effRes.EnvBindings...)
+		} else {
+			injectedEnv = append(injectedEnv, filterSandboxEnvBindings(effRes.EnvBindings, targetEngine)...)
+		}
 	}
 
 	return &Decision{
-		Tier:        selectedTier,
-		Engine:      targetEngine,
-		BinaryPath:  binPath,
-		ExecArgs:    execArgs,
-		InjectedEnv: injectedEnv,
-		Reason:      matchReason,
-		Command:     cmdArgs,
-		Options:     opts,
-		PolicyFile:  policyFile,
+		Tier:                selectedTier,
+		Engine:              targetEngine,
+		BinaryPath:          binPath,
+		ExecArgs:            execArgs,
+		InjectedEnv:         injectedEnv,
+		Warnings:            mergeWarnings,
+		Reason:              matchReason,
+		Command:             cmdArgs,
+		Options:             opts,
+		PolicyFile:          policyFile,
+		PolicyMode:          effRes.Mode,
+		TrustedWorkload:     trustedCLI,
+		SandboxPolicyEnvVar: sandboxEnvVar,
 	}, nil
 }
 
@@ -843,8 +957,8 @@ func Execute(ctx context.Context, dec *Decision) (int, error) {
 
 	cmd := exec.CommandContext(ctx, dec.BinaryPath, dec.ExecArgs...)
 	procident.ConfigureChildProcGroup(cmd)
-	if len(dec.InjectedEnv) > 0 {
-		cmd.Env = append(os.Environ(), dec.InjectedEnv...)
+	if !dec.TrustedWorkload || len(dec.InjectedEnv) > 0 {
+		cmd.Env = filterChildEnv(os.Environ(), dec.InjectedEnv, dec.TrustedWorkload, dec.SandboxPolicyEnvVar)
 	}
 	if dec.Options != nil {
 		if dec.Options.Dir != "" {

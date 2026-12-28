@@ -28,6 +28,7 @@ import (
 	"github.com/bonjoski/fabrial/pkg/check"
 	"github.com/bonjoski/fabrial/pkg/circuitbreaker"
 	"github.com/bonjoski/fabrial/pkg/doctor"
+	"github.com/bonjoski/fabrial/pkg/epvp"
 	"github.com/bonjoski/fabrial/pkg/initscan"
 	"github.com/bonjoski/fabrial/pkg/integration"
 	"github.com/bonjoski/fabrial/pkg/pillars"
@@ -46,11 +47,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	cmd := os.Args[1]
-	args := os.Args[2:]
+	allArgs := os.Args[1:]
+	cmd := allArgs[0]
+	args := allArgs[1:]
 
-	if handled, code := dispatchRootPrecheck(os.Args[1:], os.Stdout, os.Stderr); handled {
+	if handled, code := dispatchRootPrecheck(allArgs, os.Stdout, os.Stderr); handled {
 		os.Exit(code)
+	}
+
+	activePolicy, policyActive, preCode := startupPolicyPreflight(allArgs, os.Stderr)
+	if preCode != 0 {
+		os.Exit(preCode)
 	}
 
 	switch cmd {
@@ -62,7 +69,7 @@ func main() {
 		os.Exit(runVersion(args, os.Stdout, os.Stderr))
 
 	case "session":
-		handleSession(args)
+		handleSessionWithPolicy(args, activePolicy, policyActive)
 
 	case "queue":
 		handleQueue(args)
@@ -71,7 +78,7 @@ func main() {
 		sessionFile := session.DefaultSessionFilePath()
 		sm := session.NewSessionManager()
 		_ = sm.LoadFromFile(sessionFile)
-		handleSessionLaunch(args, sm)
+		handleSessionLaunchWithPolicy(args, sm, activePolicy, policyActive)
 
 	case "auth":
 		handleAuth(args)
@@ -89,7 +96,7 @@ func main() {
 		handlePolicy(append([]string{"pull"}, args...))
 
 	case "exec", "run":
-		handleExec(args)
+		os.Exit(runExecWithPolicy(args, os.Stdout, os.Stderr, activePolicy, policyActive))
 
 	case "doctor":
 		handleDoctor(args)
@@ -142,8 +149,149 @@ func main() {
 
 	default:
 		// Direct shorthand: valid exec flags or executable, run it
-		handleExec(os.Args[1:])
+		os.Exit(runExecWithPolicy(allArgs, os.Stdout, os.Stderr, activePolicy, policyActive))
 	}
+}
+
+// runCLIWithIO executes the CLI entrypoint with full startup preflight and exemptions for tests.
+func runCLIWithIO(allArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(allArgs) == 0 {
+		return 1
+	}
+	if handled, code := dispatchRootPrecheck(allArgs, stdout, stderr); handled {
+		return code
+	}
+	activePolicy, policyActive, preCode := startupPolicyPreflight(allArgs, stderr)
+	if preCode != 0 {
+		return preCode
+	}
+
+	cmd := allArgs[0]
+	args := allArgs[1:]
+	switch cmd {
+	case "help", "-h", "--help":
+		_, _ = fmt.Fprintln(stdout, "Usage: fabrial <command> [flags]")
+		return 0
+	case "version", "-v", "--version":
+		return runVersion(args, stdout, stderr)
+	case "doctor":
+		return runDoctor(args, ".", stdout, stderr)
+	case "policy":
+		return runPolicyWithIO(args, ".", stdin, stdout, stderr)
+	case "sync":
+		return runPolicyWithIO(append([]string{"pull"}, args...), ".", stdin, stdout, stderr)
+	case "auth":
+		return runAuth(args, stdout, stderr)
+	case "exec", "run":
+		return runExecWithPolicy(args, stdout, stderr, activePolicy, policyActive)
+	case "session":
+		return runSessionWithPolicy(args, stdout, stderr, activePolicy, policyActive)
+	case "explain":
+		return runExplain(args, stdout, stderr)
+	case "check":
+		return runCheck(args, stdout, stderr)
+	case "completion":
+		return runCompletion(args, stdout, stderr)
+	case "gc":
+		return runGC(args, stdout, stderr)
+	default:
+		return runExecWithPolicy(allArgs, stdout, stderr, activePolicy, policyActive)
+	}
+}
+
+func isPolicyExemptCommand(allArgs []string) bool {
+	if len(allArgs) == 0 {
+		return true
+	}
+	for _, a := range allArgs {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	cmd := allArgs[0]
+	var sub string
+	if len(allArgs) > 1 {
+		sub = allArgs[1]
+	}
+	switch cmd {
+	case "help", "-h", "--help", "version", "-v", "--version", "doctor", "sync", "register", "login":
+		return true
+	case "policy":
+		return sub == "manifest" || sub == "validate" || sub == "pull" || sub == "status" || sub == "help" || sub == "-h" || sub == "--help"
+	case "auth":
+		return sub == "pull" || sub == "login" || sub == "logout" || sub == "status" || sub == "help" || sub == "-h" || sub == "--help"
+	}
+	return false
+}
+
+func startupPolicyPreflight(allArgs []string, stderr io.Writer) (epvp.Policy, bool, int) {
+	if isPolicyExemptCommand(allArgs) {
+		return epvp.DefaultPolicy(), false, 0
+	}
+	asJSON := wantsJSONOutput(allArgs, stderr)
+	showWhy := argsWantWhy(allArgs)
+
+	_, _, pErr := epvp.LoadFromEnv()
+	if pErr != nil {
+		field := "$"
+		var pe *epvp.PolicyError
+		if errors.As(pErr, &pe) && pe.Field != "" {
+			field = pe.Field
+		}
+		ffe := &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_POLICY_INVALID",
+			EnvVar:         epvp.PolicyEnvVar,
+			Field:          field,
+			Summary:        ux.SanitizeSingleLine(pErr.Error()),
+			RemediationCmd: "fabrial policy validate --stdin",
+			WhyOneLiner:    "BONJOSKI_POLICY_FABRIAL failed fail-closed PPMS v1 schema validation at startup.",
+			ExitCode:       10,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return epvp.Policy{}, false, 10
+	}
+
+	pol, active, cErr := router.CheckOperationalPolicyGates()
+	if cErr != nil {
+		if code, ok := renderFixForwardIfPresent(cErr, stderr, asJSON, showWhy); ok {
+			return epvp.Policy{}, false, code
+		}
+		return epvp.Policy{}, false, router.ExitCacheVerifyFailed
+	}
+
+	return pol, active, 0
+}
+
+func wantsJSONOutput(args []string, stderr io.Writer) bool {
+	if envOut := strings.TrimSpace(os.Getenv("FABRIAL_OUTPUT")); envOut != "" {
+		return strings.EqualFold(envOut, "json")
+	}
+	explicit := false
+	val := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		switch a {
+		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1", "--error-format=json", "-error-format=json":
+			explicit = true
+			val = true
+		case "--json=false", "-json=false", "--json=0", "-json=0":
+			explicit = true
+			val = false
+		}
+	}
+	if explicit {
+		return val
+	}
+	if f, ok := stderr.(*os.File); ok && !isTerminalFunc(int(f.Fd())) {
+		return true
+	}
+	return false
 }
 
 func argsWantJSON(args []string) bool {
@@ -153,7 +301,7 @@ func argsWantJSON(args []string) bool {
 			break
 		}
 		switch a {
-		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1":
+		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1", "--error-format=json", "-error-format=json":
 			want = true
 		case "--json=false", "-json=false", "--json=0", "-json=0":
 			want = false
@@ -258,7 +406,7 @@ Start Here (60-Second Quickstart):
 3. Onboarding, Policy, Trust & Integrity:
   fabrial init [--mcp|--hooks] [--apply|--rollback] [--global] [--target <ide>] [--no-conjoiner-wrap] [--json]
   fabrial integrate [superengineering|antigravity] [path] [--global]  [legacy alias for IDE setup]
-  fabrial policy [manifest|validate|status|pull] [--dir <path>] [--json]
+  fabrial policy [manifest|validate|effective|status|pull] [--dir <path>] [--json] [--explain]
   fabrial receipt [verify|status] [--session <id>] [--pubkey-b64 <b64>] [--json]
   fabrial trust [pillar <name>|list|remove <name>] [--json]
 
@@ -369,13 +517,18 @@ func handleExec(args []string) {
 }
 
 func runExec(args []string, stdout, stderr io.Writer) int {
+	return runExecWithPolicy(args, stdout, stderr, epvp.Policy{}, false)
+}
+
+func runExecWithPolicy(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	flagPart := execFlagSlice(args)
 	asJSON := argsWantJSON(flagPart)
+	errJSON := wantsJSONOutput(flagPart, stderr)
 	showWhy := argsWantWhy(flagPart)
 
 	opts, cmdArgs, err := router.ParseArgs(args)
 	if err != nil {
-		if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
+		if code, ok := renderFixForwardIfPresent(err, stderr, errJSON, showWhy); ok {
 			return code
 		}
 		ffe := &ux.FixForwardError{
@@ -386,11 +539,15 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 			WhyOneLiner:    "Verify flag syntax and values before executing commands through Fabrial.",
 			ExitCode:       2,
 		}
-		_ = ffe.Render(stderr, asJSON, showWhy)
+		_ = ffe.Render(stderr, errJSON, showWhy)
 		return 2
 	}
 	opts.Stdout = stdout
 	opts.Stderr = stderr
+	if policyActive {
+		polCopy := activePolicy
+		opts.FabrialPolicy = &polCopy
+	}
 
 	if len(cmdArgs) == 0 {
 		ffe := &ux.FixForwardError{
@@ -401,14 +558,14 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 			WhyOneLiner:    "Pass a target command after `--` or directly after Fabrial execution flags.",
 			ExitCode:       2,
 		}
-		_ = ffe.Render(stderr, asJSON, showWhy)
+		_ = ffe.Render(stderr, errJSON, showWhy)
 		return 2
 	}
 
 	ctx := context.Background()
 	decision, err := router.Route(opts, cmdArgs)
 	if err != nil {
-		if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
+		if code, ok := renderFixForwardIfPresent(err, stderr, errJSON, showWhy); ok {
 			return code
 		}
 		fmt.Fprintf(stderr, "fabrial: routing error: %v\n", err)
@@ -416,7 +573,7 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if opts.DryRun && asJSON {
-		_ = json.NewEncoder(stdout).Encode(map[string]any{
+		payload := map[string]any{
 			"dry_run":      true,
 			"tier":         decision.Tier.String(),
 			"engine":       decision.Engine,
@@ -426,13 +583,18 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 			"reason":       decision.Reason,
 			"command":      decision.Command,
 			"policy_file":  decision.PolicyFile,
-		})
+			"policy_mode":  decision.PolicyMode,
+		}
+		if len(decision.Warnings) > 0 {
+			payload["warnings"] = decision.Warnings
+		}
+		_ = json.NewEncoder(stdout).Encode(payload)
 		return 0
 	}
 
 	exitCode, err := router.Execute(ctx, decision)
 	if err != nil {
-		if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
+		if code, ok := renderFixForwardIfPresent(err, stderr, errJSON, showWhy); ok {
 			return code
 		}
 		fmt.Fprintf(stderr, "fabrial: execution error: %v\n", err)
@@ -580,6 +742,15 @@ func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
 		}
 	} else {
 		fmt.Fprintln(stdout, doctor.FormatTable(results))
+		if selfState.PolicyCache != nil {
+			fmt.Fprintf(stdout, "Policy Cache:  [%s] mode=%s — %s\n", selfState.PolicyCache.Status, selfState.PolicyCache.Mode, selfState.PolicyCache.Details)
+			if selfState.PolicyCache.Status == "FAIL" && selfState.PolicyCache.RemediationCmd != "" {
+				fmt.Fprintf(stdout, "   Fix: %s\n", selfState.PolicyCache.RemediationCmd)
+			}
+			for _, w := range selfState.PolicyCache.Warnings {
+				fmt.Fprintf(stdout, "   Warning: %s\n", ux.SanitizeSingleLine(w))
+			}
+		}
 		if doSummary {
 			fmt.Fprintf(stdout, "Self-State: [%s] %s\n", selfState.Status, selfState.Details)
 		}
@@ -1561,10 +1732,10 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 		"exit-codes": {
 			Tool:           "fabrial",
 			Code:           "FABRIAL_EXPLAIN_EXIT_CODES",
-			Summary:        "Canonical Fabrial CLI exit codes (0, 1, 2, 10, 126)",
+			Summary:        "Canonical Fabrial CLI exit codes (0, 1, 2, 10, 11, 12, 20, 126)",
 			RemediationCmd: "fabrial doctor --strict --json",
-			WhyOneLiner:    "0=ok | 1=runtime/doctor degraded | 2=invalid CLI flags/conflicts | 10=policy denial | 126=pinned pillar missing/tampered.",
-			DeepWhy:        "Security blocks (exit 10 / 126) and usage errors (exit 2) are cleanly separated from transient runtime failures (exit 1) so CI and agents can branch deterministically.",
+			WhyOneLiner:    "0=ok | 1=runtime/doctor degraded | 2=invalid CLI flags/conflicts | 10=env policy invalid | 11=policy cache verify failed | 12=policy block | 20=workspace poisoned | 126=pinned pillar missing/tampered.",
+			DeepWhy:        "Security blocks (exit 10 malformed BONJOSKI_POLICY_FABRIAL, 11 cache verification failure, 12 [POLICY_BLOCK] runtime enforcement, 20 workspace poisoning, 126 pinned pillar) and usage errors (exit 2) are cleanly separated from transient runtime failures (exit 1) so CI and agents can branch deterministically.",
 			References:     []string{"UB-CLI-v2"},
 			ExitCode:       0,
 		},
@@ -1735,13 +1906,21 @@ func handleServe(args []string) {
 }
 
 func handleSession(args []string) {
-	code := runSession(args, os.Stdout, os.Stderr)
+	handleSessionWithPolicy(args, epvp.Policy{}, false)
+}
+
+func handleSessionWithPolicy(args []string, activePolicy epvp.Policy, policyActive bool) {
+	code := runSessionWithPolicy(args, os.Stdout, os.Stderr, activePolicy, policyActive)
 	if code != 0 {
 		os.Exit(code)
 	}
 }
 
 func runSession(args []string, stdout, stderr io.Writer) int {
+	return runSessionWithPolicy(args, stdout, stderr, epvp.Policy{}, false)
+}
+
+func runSessionWithPolicy(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	if len(args) == 0 {
 		_, _ = fmt.Fprintln(stdout, "Usage: fabrial session [begin|child|env|list|kill|launch] [--json] [--non-interactive]")
 		return 1
@@ -1976,6 +2155,37 @@ Subcommands:
 			return 1
 		}
 
+		if !policyActive {
+			effPol, effActive, gErr := router.CheckOperationalPolicyGates()
+			if gErr != nil {
+				if code, ok := renderFixForwardIfPresent(gErr, stderr, wantsJSONOutput(subArgs, stderr), argsWantWhy(subArgs)); ok {
+					return code
+				}
+				return router.ExitCacheVerifyFailed
+			}
+			activePolicy = effPol
+			policyActive = effActive
+		}
+
+		if policyActive && activePolicy.MaxSubagentWorkers > 0 {
+			activeChildren := 0
+			for _, s := range sm.ActiveSessions() {
+				if !s.IsMaster && !s.Revoked && !s.IsExpired() {
+					activeChildren++
+				}
+			}
+			if activeChildren >= activePolicy.MaxSubagentWorkers {
+				ffe := router.PolicyBlockError(
+					"FABRIAL_POLICY_BLOCK",
+					fmt.Sprintf("[POLICY_BLOCK] max_subagent_workers=%d reached (%d active child sessions)", activePolicy.MaxSubagentWorkers, activeChildren),
+					"fabrial session list",
+					"BONJOSKI_POLICY_FABRIAL caps concurrent subagent child sessions fail-closed.",
+				)
+				_ = ffe.Render(stderr, wantsJSONOutput(subArgs, stderr), argsWantWhy(subArgs))
+				return router.ExitPolicyBlock
+			}
+		}
+
 		childGrant, err := sm.DeriveChildSession(context.Background(), session.SessionID(parentID), taskID, scopes)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error deriving child session: %v\n", err)
@@ -2097,6 +2307,10 @@ Subcommands:
 }
 
 func handleSessionLaunch(args []string, sm *session.SessionManager) {
+	handleSessionLaunchWithPolicy(args, sm, epvp.Policy{}, false)
+}
+
+func handleSessionLaunchWithPolicy(args []string, sm *session.SessionManager, activePolicy epvp.Policy, policyActive bool) {
 	var targetCmd string
 	var targetArgs []string
 	profile := "agent"
@@ -2138,6 +2352,29 @@ func handleSessionLaunch(args []string, sm *session.SessionManager) {
 	if targetCmd == "" {
 		fmt.Fprintf(os.Stderr, "Usage: fabrial launch [--profile <profile>] [--no-airlock] [--allow-degraded-local] [--] <command> [args...]\n")
 		os.Exit(1)
+	}
+
+	if !policyActive {
+		effPol, effActive, gErr := router.CheckOperationalPolicyGates()
+		if gErr != nil {
+			if code, ok := renderFixForwardIfPresent(gErr, os.Stderr, wantsJSONOutput(args, os.Stderr), argsWantWhy(args)); ok {
+				os.Exit(code)
+			}
+			os.Exit(router.ExitCacheVerifyFailed)
+		}
+		activePolicy = effPol
+		policyActive = effActive
+	}
+
+	if policyActive && activePolicy.FailClosedOnError && allowUnsandboxed {
+		ffe := router.PolicyBlockError(
+			"FABRIAL_POLICY_BLOCK",
+			"[POLICY_BLOCK] fail_closed_on_error=true forbids --allow-degraded-local bypass",
+			"fabrial launch -- <command>",
+			"Startup policy requires fail-closed confinement.",
+		)
+		_ = ffe.Render(os.Stderr, wantsJSONOutput(args, os.Stderr), argsWantWhy(args))
+		os.Exit(router.ExitPolicyBlock)
 	}
 
 	wd, _ := os.Getwd()
@@ -2495,24 +2732,39 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 }
 
 func handleAuth(args []string) {
+	code := runAuth(args, os.Stdout, os.Stderr)
+	if code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runAuth(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		handleAuthStatus()
-		return
+		return 0
 	}
 
 	sub := args[0]
 	subArgs := args[1:]
 
 	switch sub {
+	case "-h", "--help", "help":
+		_, _ = fmt.Fprintln(stdout, "Usage: fabrial auth [login|status|pull|logout]")
+		return 0
 	case "login":
 		handleAuthLogin(subArgs)
+		return 0
 	case "status":
 		handleAuthStatus()
+		return 0
+	case "pull":
+		return runPolicyPull(subArgs, stdout, stderr)
 	case "logout":
 		handleAuthLogout()
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown auth command: %s (usage: fabrial auth [login|status|logout])\n", sub)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Unknown auth command: %s (usage: fabrial auth [login|status|pull|logout])\n", sub)
+		return 1
 	}
 }
 
@@ -2799,19 +3051,28 @@ func handlePolicy(args []string) {
 }
 
 func runPolicy(args []string, projectDir string, stdout, stderr io.Writer) int {
+	return runPolicyWithIO(args, projectDir, os.Stdin, stdout, stderr)
+}
+
+func runPolicyWithIO(args []string, projectDir string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
+		case "-h", "--help", "help":
+			_, _ = fmt.Fprintln(stdout, "Usage: fabrial policy <manifest|validate|effective|status|pull> [flags]")
+			return 0
 		case "manifest":
 			return runPolicyManifest(args[1:], stdout, stderr)
 		case "validate":
-			return runPolicyValidate(args[1:], projectDir, os.Stdin, stdout, stderr)
+			return runPolicyValidate(args[1:], projectDir, stdin, stdout, stderr)
+		case "effective":
+			return runPolicyEffective(args[1:], projectDir, stdout, stderr)
 		}
 	}
 
 	req, reqErr := pillars.LoadRequirements("", projectDir)
 	if reqErr == nil {
 		if err := pillars.DefaultResolver().EnforceRequired(req); err != nil {
-			if code, ok := renderFixForwardIfPresent(err, stderr, false, false); ok {
+			if code, ok := renderFixForwardIfPresent(err, stderr, wantsJSONOutput(args, stderr), argsWantWhy(args)); ok {
 				return code
 			}
 			fmt.Fprintf(stderr, "❌ Required pillar check failed: %v\n", err)
@@ -2824,9 +3085,16 @@ func runPolicy(args []string, projectDir string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	return runPolicyPull(args, stdout, stderr)
+}
+
+func runPolicyPull(args []string, stdout, stderr io.Writer) int {
 	insecure := false
 	for _, arg := range args {
 		switch arg {
+		case "-h", "--help", "help":
+			_, _ = fmt.Fprintln(stdout, "Usage: fabrial auth pull [--json]")
+			return 0
 		case "--insecure", "--insecure-tls":
 			fmt.Fprintf(stderr, "Error: TLS certificate verification cannot be disabled; set FABRIAL_CA_CERT=<ca.pem> for local CAs\n")
 			return 1

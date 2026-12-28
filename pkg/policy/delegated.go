@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bonjoski/fabrial/pkg/epvp"
 )
 
 const (
@@ -35,6 +36,9 @@ const (
 	MaxEPVPOutputBytes = 1 << 20
 	// MaxEnvPolicyBytes caps a single BONJOSKI_POLICY_<TOOL> environment value at 64 KiB.
 	MaxEnvPolicyBytes = 64 << 10
+	// MaxTotalEnvPolicyBytes caps the aggregate size of all BONJOSKI_POLICY_* env bindings
+	// at 128 KiB so 17 simultaneous tools cannot approach macOS kern.argmax (1 MiB) / execve E2BIG.
+	MaxTotalEnvPolicyBytes = 128 << 10
 )
 
 var (
@@ -658,147 +662,42 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// ValidateFabrialPolicyBlock validates Fabrial's own PPMS v1 policy block strictly (fail-closed).
+// ValidateFabrialPolicyBlock validates Fabrial's own PPMS v1 policy block strictly (fail-closed)
+// via the canonical pkg/epvp validator.
 func ValidateFabrialPolicyBlock(rawPolicy []byte) ([]EPVPValidationError, []string) {
-	var errs []EPVPValidationError
-	var warnings []string
-
-	dec := json.NewDecoder(bytes.NewReader(rawPolicy))
-	dec.UseNumber()
-
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return []EPVPValidationError{{Field: "policy", Code: "INVALID_TYPE", Message: "policy must be a JSON object"}}, nil
+	epvpErrs, warnings := epvp.ValidatePolicyBlock(rawPolicy)
+	if len(epvpErrs) == 0 {
+		return nil, warnings
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return []EPVPValidationError{{Field: "policy", Code: "TRAILING_DATA", Message: "unexpected trailing data"}}, nil
-	}
-
-	allowed := map[string]struct{}{
-		"default_tier":                  {},
-		"required_tiers":                {},
-		"biometric_preflight_amortized": {},
-		"circuit_breaker_enabled":       {},
-		"max_subagent_workers":          {},
-		"escalate_shell_builtins":       {},
-		"fail_closed_on_error":          {},
-	}
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if _, ok := allowed[k]; !ok {
-			errs = append(errs, EPVPValidationError{
-				Field:   k,
-				Code:    "UNKNOWN_FIELD",
-				Message: fmt.Sprintf("unknown Fabrial policy field %q", k),
-			})
+	errs := make([]EPVPValidationError, len(epvpErrs))
+	for i, e := range epvpErrs {
+		errs[i] = EPVPValidationError{
+			Field:   e.Field,
+			Code:    e.Code,
+			Message: e.Message,
 		}
 	}
-
-	rawTier, ok := obj["default_tier"]
-	if !ok {
-		errs = append(errs, EPVPValidationError{Field: "default_tier", Code: "REQUIRED_FIELD", Message: "default_tier is required (airlock or aegisbox)"})
-	} else if tier, isStr := rawTier.(string); !isStr {
-		errs = append(errs, EPVPValidationError{Field: "default_tier", Code: "INVALID_TYPE", Message: "default_tier must be a string"})
-	} else if tier != "airlock" && tier != "aegisbox" {
-		errs = append(errs, EPVPValidationError{Field: "default_tier", Code: "INVALID_ENUM", Message: fmt.Sprintf("default_tier %q must be airlock or aegisbox", tier)})
-	}
-
-	for _, bf := range []string{"biometric_preflight_amortized", "circuit_breaker_enabled", "escalate_shell_builtins", "fail_closed_on_error"} {
-		if v, exists := obj[bf]; exists {
-			b, isBool := v.(bool)
-			if !isBool {
-				errs = append(errs, EPVPValidationError{Field: bf, Code: "INVALID_TYPE", Message: fmt.Sprintf("%s must be a boolean", bf)})
-			} else if bf == "fail_closed_on_error" && !b {
-				warnings = append(warnings, "fail_closed_on_error=false weakens fail-closed guarantees")
-			}
-		}
-	}
-
-	if v, exists := obj["max_subagent_workers"]; exists {
-		num, ok := v.(json.Number)
-		if !ok || strings.ContainsAny(num.String(), ".eE") {
-			errs = append(errs, EPVPValidationError{Field: "max_subagent_workers", Code: "INVALID_TYPE", Message: "max_subagent_workers must be an integer"})
-		} else if n, err := num.Int64(); err != nil || n == math.MinInt64 || n < 1 || n > 32 {
-			errs = append(errs, EPVPValidationError{Field: "max_subagent_workers", Code: "OUT_OF_RANGE", Message: "max_subagent_workers must be between 1 and 32"})
-		}
-	}
-
-	if v, exists := obj["required_tiers"]; exists {
-		m, ok := v.(map[string]any)
-		if !ok {
-			errs = append(errs, EPVPValidationError{Field: "required_tiers", Code: "INVALID_TYPE", Message: "required_tiers must be an object mapping command prefix to tier"})
-		} else {
-			for k, val := range m {
-				s, isStr := val.(string)
-				if !isStr || (s != "airlock" && s != "aegisbox") {
-					errs = append(errs, EPVPValidationError{
-						Field:   "required_tiers." + k,
-						Code:    "INVALID_ENUM",
-						Message: fmt.Sprintf("required_tiers[%q] must be airlock or aegisbox", k),
-					})
-				}
-			}
-		}
-	}
-
 	return errs, warnings
 }
 
 // ValidateFabrialEPVPReader handles `fabrial policy validate --stdin` requests for Fabrial itself.
 func ValidateFabrialEPVPReader(r io.Reader) EPVPResponse {
+	er := epvp.ValidateReader(r)
 	resp := EPVPResponse{
-		ProtocolVersion: EPVPProtocolVersion,
-		Tool:            "fabrial",
-		Valid:           false,
+		ProtocolVersion: er.ProtocolVersion,
+		Tool:            er.Tool,
+		Valid:           er.Valid,
+		Warnings:        er.Warnings,
 	}
-	if r == nil {
-		resp.Errors = []EPVPValidationError{{Field: "$", Code: "EMPTY_INPUT", Message: "empty stdin"}}
-		return resp
+	if len(er.Errors) > 0 {
+		resp.Errors = make([]EPVPValidationError, len(er.Errors))
+		for i, e := range er.Errors {
+			resp.Errors[i] = EPVPValidationError{
+				Field:   e.Field,
+				Code:    e.Code,
+				Message: e.Message,
+			}
+		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, MaxEPVPOutputBytes+1))
-	if err != nil {
-		resp.Errors = []EPVPValidationError{{Field: "$", Code: "READ_ERROR", Message: err.Error()}}
-		return resp
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		resp.Errors = []EPVPValidationError{{Field: "$", Code: "EMPTY_INPUT", Message: "empty validation payload"}}
-		return resp
-	}
-	if len(raw) > MaxEPVPOutputBytes {
-		resp.Errors = []EPVPValidationError{{Field: "$", Code: "PAYLOAD_TOO_LARGE", Message: "payload exceeds 1 MiB"}}
-		return resp
-	}
-
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var req EPVPRequest
-	if err := dec.Decode(&req); err != nil {
-		resp.Errors = []EPVPValidationError{{Field: "$", Code: "MALFORMED_JSON", Message: err.Error()}}
-		return resp
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		resp.Errors = []EPVPValidationError{{Field: "$", Code: "TRAILING_DATA", Message: "unexpected trailing data"}}
-		return resp
-	}
-	if req.ProtocolVersion != EPVPProtocolVersion {
-		resp.Errors = append(resp.Errors, EPVPValidationError{Field: "protocol_version", Code: "UNSUPPORTED_PROTOCOL", Message: fmt.Sprintf("expected %q", EPVPProtocolVersion)})
-	}
-	if req.Tool != "fabrial" {
-		resp.Errors = append(resp.Errors, EPVPValidationError{Field: "tool", Code: "TOOL_MISMATCH", Message: fmt.Sprintf("expected tool %q, got %q", "fabrial", req.Tool)})
-	}
-	if len(bytes.TrimSpace(req.Policy)) == 0 || bytes.Equal(bytes.TrimSpace(req.Policy), []byte("null")) {
-		resp.Errors = append(resp.Errors, EPVPValidationError{Field: "policy", Code: "REQUIRED_FIELD", Message: "policy object is required"})
-		return resp
-	}
-	errs, warnings := ValidateFabrialPolicyBlock(req.Policy)
-	resp.Errors = append(resp.Errors, errs...)
-	resp.Warnings = append(resp.Warnings, warnings...)
-	resp.Valid = len(resp.Errors) == 0
 	return resp
 }

@@ -5,6 +5,7 @@ package doctor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -356,12 +357,16 @@ func CheckStrictHealthWithSelf(results []PillarHealth, self SelfState) *ux.FixFo
 		return ffe
 	}
 	if self.Status == "DEGRADED" {
+		rem := "fabrial doctor --fix"
+		if self.PolicyCache != nil && self.PolicyCache.Status == "FAIL" && self.PolicyCache.RemediationCmd != "" {
+			rem = self.PolicyCache.RemediationCmd
+		}
 		return &ux.FixForwardError{
 			Tool:           "fabrial",
 			Code:           "FABRIAL_DOCTOR_STRICT_DEGRADED",
 			Summary:        fmt.Sprintf("Strict doctor check failed (DEGRADED): local Fabrial state unsafe (%s)", self.Details),
-			RemediationCmd: "fabrial doctor --fix",
-			WhyOneLiner:    "With --strict (or FABRIAL_DOCTOR_STRICT=1), local ~/.fabrial state symlinks or insecure permissions fail closed for CI gating.",
+			RemediationCmd: rem,
+			WhyOneLiner:    "With --strict (or FABRIAL_DOCTOR_STRICT=1), local ~/.fabrial state symlinks, insecure permissions, or failed policy cache checks fail closed for CI gating.",
 			ExitCode:       1,
 		}
 	}
@@ -739,17 +744,34 @@ func FormatJSON(results []PillarHealth) ([]byte, error) {
 	return json.MarshalIndent(results, "", "  ")
 }
 
+// PolicyCacheState reports signed-vs-standalone policy cache provenance and verification status.
+type PolicyCacheState struct {
+	Mode            string   `json:"mode"`   // "signed" | "standalone" | "degraded"
+	Status          string   `json:"status"` // "PASS" | "WARN" | "FAIL"
+	CachePath       string   `json:"cache_path,omitempty"`
+	AuthorityPinned bool     `json:"authority_pinned"`
+	PinSource       string   `json:"pin_source,omitempty"`
+	TenantID        string   `json:"tenant_id,omitempty"`
+	BundleVersion   int64    `json:"bundle_version,omitempty"`
+	PolicyTools     int      `json:"policy_tools,omitempty"`
+	Details         string   `json:"details,omitempty"`
+	RemediationCmd  string   `json:"remediation_cmd,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
+}
+
 // SelfState reports read-only health of Fabrial's own local workstation state (~/.fabrial).
 type SelfState struct {
-	HomeDir          string `json:"home_dir,omitempty"`
-	SocketPath       string `json:"socket_path,omitempty"`
-	SocketStatus     string `json:"socket_status"`
-	PolicyPath       string `json:"policy_path,omitempty"`
-	PolicyExists     bool   `json:"policy_exists"`
-	TrustStorePath   string `json:"trust_store_path,omitempty"`
-	TrustStoreStatus string `json:"trust_store_status"`
-	Status           string `json:"status"` // READY | DEGRADED | UNINITIALIZED
-	Details          string `json:"details"`
+	HomeDir          string            `json:"home_dir,omitempty"`
+	SocketPath       string            `json:"socket_path,omitempty"`
+	SocketStatus     string            `json:"socket_status"`
+	PolicyPath       string            `json:"policy_path,omitempty"`
+	PolicyExists     bool              `json:"policy_exists"`
+	PolicyProvenance string            `json:"policy_provenance,omitempty"` // "signed" | "standalone" | "degraded"
+	PolicyCache      *PolicyCacheState `json:"policy_cache,omitempty"`
+	TrustStorePath   string            `json:"trust_store_path,omitempty"`
+	TrustStoreStatus string            `json:"trust_store_status"`
+	Status           string            `json:"status"` // READY | DEGRADED | UNINITIALIZED
+	Details          string            `json:"details"`
 }
 
 // SummaryReport wraps overall_status, pillars, and local self_state for `fabrial doctor --summary --json`.
@@ -830,20 +852,99 @@ func InspectSelfState(projectDir string) SelfState {
 	if strings.TrimSpace(projectDir) == "" {
 		projectDir = "."
 	}
-	if _, fPath, perr := policy.LoadPolicy("", projectDir); perr == nil && fPath != "" {
-		state.PolicyPath = fPath
-		state.PolicyExists = true
+	var loadedPol *policy.Policy
+	if pol, fPath, perr := policy.LoadPolicy("", projectDir); perr == nil {
+		loadedPol = pol
+		if fPath != "" {
+			state.PolicyPath = fPath
+			state.PolicyExists = true
+		}
+	}
+
+	pcState := inspectPolicyCacheProvenance(loadedPol)
+	state.PolicyCache = pcState
+	state.PolicyProvenance = pcState.Mode
+	if pcState.Status == "FAIL" {
+		state.Status = "DEGRADED"
+		if state.Details == "" {
+			state.Details = pcState.Details
+		} else {
+			state.Details = state.Details + "; " + pcState.Details
+		}
 	}
 
 	if state.Details == "" {
 		switch state.Status {
 		case "READY":
-			state.Details = fmt.Sprintf("local state %s verified (socket=%s, trust_store=%s)", state.HomeDir, state.SocketStatus, state.TrustStoreStatus)
+			state.Details = fmt.Sprintf("local state %s verified (socket=%s, trust_store=%s, policy=%s/%s)", state.HomeDir, state.SocketStatus, state.TrustStoreStatus, pcState.Mode, pcState.Status)
 		case "UNINITIALIZED":
-			state.Details = "no ~/.fabrial directory initialized yet (zero-config mode)"
+			state.Details = fmt.Sprintf("no ~/.fabrial directory initialized yet (zero-config mode, policy=%s/%s)", pcState.Mode, pcState.Status)
 		}
 	}
 	return state
+}
+
+func inspectPolicyCacheProvenance(localPol *policy.Policy) *PolicyCacheState {
+	effRes, err := router.ResolveEffectivePolicies(localPol)
+	if err != nil {
+		st := &PolicyCacheState{
+			Mode:           "degraded",
+			Status:         "FAIL",
+			Details:        ux.SanitizeSingleLine(err.Error()),
+			RemediationCmd: "fabrial auth pull",
+		}
+		var ffe *ux.FixForwardError
+		if errors.As(err, &ffe) {
+			if ffe.Summary != "" {
+				st.Details = ffe.Summary
+			}
+			if ffe.RemediationCmd != "" {
+				st.RemediationCmd = ffe.RemediationCmd
+			}
+		}
+		if effRes != nil {
+			rep := effRes.CacheReport
+			st.CachePath = rep.PolicyPath
+			st.AuthorityPinned = rep.AuthorityPinned
+			st.PinSource = rep.PinSource
+			if rep.Bundle != nil {
+				st.TenantID = rep.Bundle.TenantID
+				st.BundleVersion = rep.Bundle.Version
+			}
+		}
+		return st
+	}
+
+	if effRes.Mode == "standalone" {
+		return &PolicyCacheState{
+			Mode:    "standalone",
+			Status:  "PASS",
+			Details: "standalone local fabrial.yaml mode (no signed policy cache)",
+		}
+	}
+
+	rep := effRes.CacheReport
+	st := &PolicyCacheState{
+		Mode:            "signed",
+		Status:          "PASS",
+		CachePath:       rep.PolicyPath,
+		AuthorityPinned: rep.AuthorityPinned,
+		PinSource:       rep.PinSource,
+		PolicyTools:     len(effRes.Policy.Policies),
+	}
+	if rep.Bundle != nil {
+		st.TenantID = rep.Bundle.TenantID
+		st.BundleVersion = rep.Bundle.Version
+		st.Details = fmt.Sprintf("signed bundle v%d verified (pin=%s, tools=%d)", rep.Bundle.Version, rep.PinSource, len(effRes.Policy.Policies))
+	} else {
+		st.Details = fmt.Sprintf("signed bundle verified (pin=%s, tools=%d)", rep.PinSource, len(effRes.Policy.Policies))
+	}
+	if effRes.MergeReport != nil && len(effRes.MergeReport.Warnings) > 0 {
+		st.Status = "WARN"
+		st.Warnings = append(st.Warnings, effRes.MergeReport.Warnings...)
+		st.Details = st.Details + "; local fabrial.yaml fields overridden"
+	}
+	return st
 }
 
 // ResolveArgusSocketPath returns the canonical user-scoped Argus socket location (~/.argus/argus.sock).

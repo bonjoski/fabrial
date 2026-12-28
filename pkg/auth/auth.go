@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,6 +229,9 @@ func Login(ctx context.Context, opts LoginOptions) (*FabrialAuthContext, *Policy
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to synchronize policy bundle: %w", err)
 	}
+	if bundle != nil && len(bundle.SignerPublicKey) > 0 && strings.TrimSpace(authCtx.AuthorityPublicKey) == "" {
+		authCtx.AuthorityPublicKey = hex.EncodeToString(bundle.SignerPublicKey)
+	}
 
 	// 4. Persist authenticated session
 	if err := SaveFabrialAuth(&authCtx); err != nil {
@@ -342,6 +346,9 @@ func Register(ctx context.Context, opts LoginOptions) (*FabrialAuthContext, *Pol
 	bundle, toolchain, err := PullAndVerifyPolicy(serverURL, rawToken, authCtx.TenantID, opts.Insecure)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to synchronize policy bundle: %w", err)
+	}
+	if bundle != nil && len(bundle.SignerPublicKey) > 0 && strings.TrimSpace(authCtx.AuthorityPublicKey) == "" {
+		authCtx.AuthorityPublicKey = hex.EncodeToString(bundle.SignerPublicKey)
 	}
 
 	if err := SaveFabrialAuth(&authCtx); err != nil {

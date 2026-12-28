@@ -5,15 +5,20 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
+
+// ErrEnvPolicyBudgetExceeded is returned when BONJOSKI_POLICY_* bindings exceed MaxEnvPolicyBytes or MaxTotalEnvPolicyBytes.
+var ErrEnvPolicyBudgetExceeded = errors.New("policy: BONJOSKI_POLICY_* environment bindings exceed byte budget")
 
 // Tier represents the isolation tier in the Sovereign Security Fabric.
 type Tier int
@@ -269,8 +274,151 @@ func (p *Policy) NormalizePolicies() error {
 	return nil
 }
 
+// ToolMergeDetail records provenance and local-field override diagnostics for one tool.
+type ToolMergeDetail struct {
+	Source               string   `json:"source"` // "signed" | "local"
+	OverrodeLocal        bool     `json:"overrode_local,omitempty"`
+	DiscardedLocalFields []string `json:"discarded_local_fields,omitempty"`
+}
+
+// MergedPolicyReport describes the result of overlaying signed control-plane blocks onto fabrial.yaml.
+type MergedPolicyReport struct {
+	Merged   map[string]json.RawMessage
+	Sources  map[string]string
+	Details  map[string]ToolMergeDetail
+	Warnings []string
+}
+
+// MergeSignedPolicies overlays verified, complete control-plane policy blocks onto local
+// fabrial.yaml policies. For any tool present in signed, the signed block completely replaces
+// the local fabrial.yaml entry as the authoritative org floor (unverified local-only fields
+// for that tool are intentionally discarded); tools absent from signed keep fabrial.yaml.
+func (p *Policy) MergeSignedPolicies(signed map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	rep, err := p.MergeSignedPoliciesDetailed(signed)
+	if err != nil {
+		return nil, err
+	}
+	return rep.Merged, nil
+}
+
+// MergeSignedPoliciesDetailed performs whole-block authoritative replacement of signed policy blocks
+// over local fabrial.yaml entries and reports provenance plus warnings when local fields are discarded.
+func (p *Policy) MergeSignedPoliciesDetailed(signed map[string]json.RawMessage) (*MergedPolicyReport, error) {
+	var localMap map[string]json.RawMessage
+	if p != nil && len(p.Policies) > 0 {
+		localMap = make(map[string]json.RawMessage, len(p.Policies))
+		for rawTool, rawVal := range p.Policies {
+			cleanTool := strings.ToLower(strings.TrimSpace(rawTool))
+			if err := ValidateToolName(cleanTool); err != nil {
+				return nil, err
+			}
+			localMap[cleanTool] = rawVal
+		}
+	}
+
+	rep := &MergedPolicyReport{
+		Merged:  make(map[string]json.RawMessage, len(signed)+len(localMap)),
+		Sources: make(map[string]string, len(signed)+len(localMap)),
+		Details: make(map[string]ToolMergeDetail, len(signed)+len(localMap)),
+	}
+
+	signedTools := make([]string, 0, len(signed))
+	for tool := range signed {
+		signedTools = append(signedTools, tool)
+	}
+	sort.Strings(signedTools)
+
+	for _, rawTool := range signedTools {
+		cleanTool := strings.ToLower(strings.TrimSpace(rawTool))
+		if err := ValidateToolName(cleanTool); err != nil {
+			return nil, err
+		}
+		if _, dup := rep.Merged[cleanTool]; dup {
+			return nil, fmt.Errorf("duplicate normalized tool %q in signed policy bundle", cleanTool)
+		}
+		compact, err := compactJSON(signed[rawTool])
+		if err != nil || len(compact) == 0 || string(compact) == "null" {
+			return nil, fmt.Errorf("invalid signed policy JSON for %q", cleanTool)
+		}
+		if len(compact) > MaxEnvPolicyBytes {
+			return nil, fmt.Errorf("%w: signed policy for %q (%d bytes) exceeds %d byte cap", ErrEnvPolicyBudgetExceeded, cleanTool, len(compact), MaxEnvPolicyBytes)
+		}
+		var signedObj map[string]any
+		if err := json.Unmarshal(compact, &signedObj); err != nil || signedObj == nil {
+			return nil, fmt.Errorf("signed policy for %q must be a JSON object", cleanTool)
+		}
+
+		rep.Merged[cleanTool] = json.RawMessage(compact)
+		rep.Sources[cleanTool] = "signed"
+		detail := ToolMergeDetail{Source: "signed"}
+
+		if localRaw, hasLocal := localMap[cleanTool]; hasLocal {
+			var localObj map[string]any
+			if localCompact, lErr := compactJSON(localRaw); lErr == nil && json.Unmarshal(localCompact, &localObj) == nil && localObj != nil {
+				var discarded []string
+				overrode := false
+				for k, lv := range localObj {
+					sv, exists := signedObj[k]
+					if !exists {
+						discarded = append(discarded, k)
+						overrode = true
+					} else if !reflect.DeepEqual(lv, sv) {
+						overrode = true
+					}
+				}
+				sort.Strings(discarded)
+				detail.OverrodeLocal = overrode
+				detail.DiscardedLocalFields = discarded
+				if len(discarded) > 0 {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+						"local fabrial.yaml policy for %s overridden by authoritative signed bundle (discarded local fields: %s)",
+						cleanTool, strings.Join(discarded, ", "),
+					))
+				} else if overrode {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+						"local fabrial.yaml policy for %s overridden by authoritative signed bundle",
+						cleanTool,
+					))
+				}
+			} else {
+				detail.OverrodeLocal = true
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+					"local fabrial.yaml policy for %s overridden by authoritative signed bundle",
+					cleanTool,
+				))
+			}
+		}
+		rep.Details[cleanTool] = detail
+	}
+
+	localTools := make([]string, 0, len(localMap))
+	for tool := range localMap {
+		localTools = append(localTools, tool)
+	}
+	sort.Strings(localTools)
+
+	for _, tool := range localTools {
+		if _, covered := rep.Merged[tool]; covered {
+			continue
+		}
+		compact, err := compactJSON(localMap[tool])
+		if err != nil || len(compact) == 0 || string(compact) == "null" {
+			return nil, fmt.Errorf("invalid local policy JSON for %q", tool)
+		}
+		if len(compact) > MaxEnvPolicyBytes {
+			return nil, fmt.Errorf("%w: local policy for %q (%d bytes) exceeds %d byte cap", ErrEnvPolicyBudgetExceeded, tool, len(compact), MaxEnvPolicyBytes)
+		}
+		rep.Merged[tool] = json.RawMessage(compact)
+		rep.Sources[tool] = "local"
+		rep.Details[tool] = ToolMergeDetail{Source: "local"}
+	}
+
+	return rep, nil
+}
+
 // EnvBindings emits zero-hop-tax BONJOSKI_POLICY_<TOOL>=<compact_json> environment bindings
-// for every valid opaque downstream policy block configured on p.
+// for every valid opaque downstream policy block configured on p, respecting MaxEnvPolicyBytes
+// and MaxTotalEnvPolicyBytes. Callers requiring fail-closed error reporting should use EnvBindingsStrict.
 func (p *Policy) EnvBindings() []string {
 	if p == nil || len(p.Policies) == 0 {
 		return nil
@@ -282,6 +430,7 @@ func (p *Policy) EnvBindings() []string {
 	sort.Strings(tools)
 
 	out := make([]string, 0, len(tools))
+	totalBytes := 0
 	for _, tool := range tools {
 		cleanTool := strings.ToLower(strings.TrimSpace(tool))
 		if err := ValidateToolName(cleanTool); err != nil {
@@ -292,9 +441,52 @@ func (p *Policy) EnvBindings() []string {
 			continue
 		}
 		envName := "BONJOSKI_POLICY_" + strings.ToUpper(strings.ReplaceAll(cleanTool, "-", "_"))
-		out = append(out, envName+"="+string(compact))
+		entry := envName + "=" + string(compact)
+		if totalBytes+len(entry) > MaxTotalEnvPolicyBytes {
+			break
+		}
+		totalBytes += len(entry)
+		out = append(out, entry)
 	}
 	return out
+}
+
+// EnvBindingsStrict emits zero-hop-tax BONJOSKI_POLICY_<TOOL>=<compact_json> environment bindings
+// and fails closed if any block is malformed, exceeds MaxEnvPolicyBytes (64 KiB), or if the
+// aggregate size across all bindings exceeds MaxTotalEnvPolicyBytes (128 KiB).
+func (p *Policy) EnvBindingsStrict() ([]string, error) {
+	if p == nil || len(p.Policies) == 0 {
+		return nil, nil
+	}
+	tools := make([]string, 0, len(p.Policies))
+	for tool := range p.Policies {
+		tools = append(tools, tool)
+	}
+	sort.Strings(tools)
+
+	out := make([]string, 0, len(tools))
+	totalBytes := 0
+	for _, tool := range tools {
+		cleanTool := strings.ToLower(strings.TrimSpace(tool))
+		if err := ValidateToolName(cleanTool); err != nil {
+			return nil, err
+		}
+		compact, err := compactJSON(p.Policies[tool])
+		if err != nil || len(compact) == 0 || string(compact) == "null" {
+			return nil, fmt.Errorf("invalid policy JSON for %q", cleanTool)
+		}
+		if len(compact) > MaxEnvPolicyBytes {
+			return nil, fmt.Errorf("%w: policy for %q (%d bytes) exceeds %d byte cap", ErrEnvPolicyBudgetExceeded, cleanTool, len(compact), MaxEnvPolicyBytes)
+		}
+		envName := "BONJOSKI_POLICY_" + strings.ToUpper(strings.ReplaceAll(cleanTool, "-", "_"))
+		entry := envName + "=" + string(compact)
+		totalBytes += len(entry)
+		if totalBytes > MaxTotalEnvPolicyBytes {
+			return nil, fmt.Errorf("%w: total BONJOSKI_POLICY_* bindings (%d bytes) exceed %d byte cap", ErrEnvPolicyBudgetExceeded, totalBytes, MaxTotalEnvPolicyBytes)
+		}
+		out = append(out, entry)
+	}
+	return out, nil
 }
 
 // GetDefaultTier returns the configured default tier or Tier1 if unspecified.

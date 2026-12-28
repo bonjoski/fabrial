@@ -12,12 +12,14 @@ import (
 // Every user-facing non-zero failure MUST supply Summary, RemediationCmd, and WhyOneLiner.
 type FixForwardError struct {
 	Tool           string   `json:"tool"`
-	Code           string   `json:"code"`            // Stable machine code, e.g. "FABRIAL_INIT_INVALID_WORKSPACE"
-	Summary        string   `json:"summary"`         // Calm 1-line explanation of what paused
-	RemediationCmd string   `json:"remediation_cmd"` // Immediate copy-pasteable fix
-	WhyOneLiner    string   `json:"why"`             // Single non-blocking educational sentence
+	Code           string   `json:"code"`                      // Stable machine code, e.g. "FABRIAL_INIT_INVALID_WORKSPACE"
+	EnvVar         string   `json:"env_var,omitempty"`         // Failing policy env var name when applicable
+	Field          string   `json:"field,omitempty"`           // Failing JSON key name (never raw policy value)
+	Summary        string   `json:"summary"`                   // Calm 1-line explanation of what paused
+	RemediationCmd string   `json:"remediation_cmd"`           // Immediate copy-pasteable fix
+	WhyOneLiner    string   `json:"why"`                       // Single non-blocking educational sentence
 	DeepWhy        string   `json:"deep_why,omitempty"`
-	References     []string `json:"references,omitempty"` // CWE / OWASP / docs links
+	References     []string `json:"references,omitempty"`      // CWE / OWASP / docs links
 	ExitCode       int      `json:"exit_code"`
 }
 
@@ -38,6 +40,8 @@ func (e *FixForwardError) Render(w io.Writer, asJSON bool, showWhy bool) error {
 		sanitized := FixForwardError{
 			Tool:           sanitizeSingleLine(e.Tool),
 			Code:           sanitizeSingleLine(e.Code),
+			EnvVar:         sanitizeSingleLine(e.EnvVar),
+			Field:          sanitizeSingleLine(e.Field),
 			Summary:        sanitizeSingleLine(e.Summary),
 			RemediationCmd: sanitizeSingleLine(e.RemediationCmd),
 			WhyOneLiner:    sanitizeSingleLine(e.WhyOneLiner),

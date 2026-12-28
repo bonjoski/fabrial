@@ -2,6 +2,9 @@ package doctor
 
 import (
 	"context"
+	"crypto/mldsa"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -11,8 +14,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bonjoski/fabrial/pkg/auth"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 )
+
+func TestMain(m *testing.M) {
+	isoDir, err := os.MkdirTemp("", "fabrial-doctor-test-*")
+	if err != nil {
+		os.Exit(1)
+	}
+	_ = os.Setenv("FABRIAL_POLICY_FILE", filepath.Join(isoDir, "policy_cache.json"))
+	_ = os.Setenv("FABRIAL_AUTH_FILE", filepath.Join(isoDir, "auth.json"))
+	_ = os.Unsetenv("FABRIAL_AUTHORITY_PUBKEY")
+	_ = os.Unsetenv("BONJOSKI_POLICY_FABRIAL")
+
+	code := m.Run()
+	_ = os.RemoveAll(isoDir)
+	os.Exit(code)
+}
 
 func createFakeBin(t *testing.T, dir, name string) {
 	t.Helper()
@@ -178,4 +197,79 @@ func TestDoctor_SocketSecurityVerification(t *testing.T) {
 			t.Errorf("expected insecure permissions reason, got: %s", reason)
 		}
 	}
+}
+
+func TestDoctor_PolicyProvenanceStates(t *testing.T) {
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	pubHex := hex.EncodeToString(priv.PublicKey().Bytes())
+
+	t.Run("StandaloneMode", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("HOME", tmp)
+		t.Setenv("FABRIAL_POLICY_FILE", filepath.Join(tmp, "policy_cache.json"))
+		t.Setenv("FABRIAL_AUTH_FILE", filepath.Join(tmp, "auth.json"))
+		t.Setenv("FABRIAL_AUTHORITY_PUBKEY", "")
+
+		self := InspectSelfState(tmp)
+		if self.PolicyProvenance != "standalone" || self.PolicyCache == nil || self.PolicyCache.Status != "PASS" {
+			t.Fatalf("expected standalone PASS, got %+v", self)
+		}
+	})
+
+	t.Run("SignedModeAndOverrideWarning", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("HOME", tmp)
+		polPath := filepath.Join(tmp, "policy_cache.json")
+		t.Setenv("FABRIAL_POLICY_FILE", polPath)
+		t.Setenv("FABRIAL_AUTH_FILE", filepath.Join(tmp, "auth.json"))
+		t.Setenv("FABRIAL_AUTHORITY_PUBKEY", pubHex)
+
+		b := &auth.PolicyBundle{
+			TenantID:   "local-dev",
+			Version:    3,
+			CreatedAt:  time.Now().UTC().Add(-time.Minute),
+			ValidUntil: time.Now().UTC().Add(time.Hour),
+			Policies: map[string]json.RawMessage{
+				"airlock": json.RawMessage(`{"profile_mode":"strict"}`),
+			},
+		}
+		if err := b.Sign(priv); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(&auth.PolicyCache{Bundle: b, CachedAt: time.Now().UTC()})
+		_ = os.WriteFile(polPath, raw, 0o600)
+
+		// Without local override -> PASS
+		workClean := t.TempDir()
+		selfClean := InspectSelfState(workClean)
+		if selfClean.PolicyProvenance != "signed" || selfClean.PolicyCache == nil || selfClean.PolicyCache.Status != "PASS" || !selfClean.PolicyCache.AuthorityPinned {
+			t.Fatalf("expected signed PASS, got %+v", selfClean)
+		}
+
+		// With weaker local fabrial.yaml -> WARN
+		workWarn := t.TempDir()
+		_ = os.WriteFile(filepath.Join(workWarn, "fabrial.yaml"), []byte("version: \"2.0\"\npolicies:\n  airlock:\n    profile_mode: permissive\n    extra_local: true\n"), 0o600)
+		selfWarn := InspectSelfState(workWarn)
+		if selfWarn.PolicyProvenance != "signed" || selfWarn.PolicyCache == nil || selfWarn.PolicyCache.Status != "WARN" || len(selfWarn.PolicyCache.Warnings) == 0 {
+			t.Fatalf("expected signed WARN on local field override, got %+v", selfWarn)
+		}
+	})
+
+	t.Run("BrokenCacheReportsFailWithoutPanicking", func(t *testing.T) {
+		tmp := t.TempDir()
+		t.Setenv("HOME", tmp)
+		polPath := filepath.Join(tmp, "policy_cache.json")
+		_ = os.WriteFile(polPath, []byte(`{"not":"a valid cache"}`), 0o600)
+		t.Setenv("FABRIAL_POLICY_FILE", polPath)
+		t.Setenv("FABRIAL_AUTH_FILE", filepath.Join(tmp, "auth.json"))
+		t.Setenv("FABRIAL_AUTHORITY_PUBKEY", pubHex)
+
+		self := InspectSelfState(tmp)
+		if self.Status != "DEGRADED" || self.PolicyProvenance != "degraded" || self.PolicyCache == nil || self.PolicyCache.Status != "FAIL" || self.PolicyCache.RemediationCmd != "fabrial auth pull" {
+			t.Fatalf("expected DEGRADED/FAIL with remediation, got %+v", self)
+		}
+	})
 }

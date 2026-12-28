@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/mldsa"
 	"crypto/sha512"
 	"crypto/subtle"
@@ -27,6 +28,9 @@ var (
 	ErrMissingKey                  = errors.New("policy: public key or private key missing")
 	ErrInvalidPolicyStructure      = errors.New("policy: invalid policy bundle structure")
 	ErrUntrustedSigner             = errors.New("policy: signer public key is not in trusted authority keyring")
+	ErrPolicyCacheMissing          = errors.New("policy: enrolled host is missing policy_cache.json")
+	ErrPolicyCacheSymlink          = errors.New("policy: refusing symlink or non-regular policy cache or auth file")
+	ErrAuthorityKeyUnpinned        = errors.New("policy: pinned authority public key is required when policy_cache.json exists")
 )
 
 const maxPolicyHTTPBytes = 4 << 20 // 4 MiB cap on control-plane policy responses
@@ -292,7 +296,55 @@ type PolicyRule struct {
 	// Policies holds opaque per-tool JSON policy blocks validated out-of-band via EPVP v1.
 	Policies         map[string]json.RawMessage `json:"policies,omitempty"`
 	// Deprecated: prefer opaque Policies map[string]json.RawMessage (EPVP v1).
-	Tools            ToolchainPolicies          `json:"tools"`
+	Tools    ToolchainPolicies `json:"tools"`
+	rawTools json.RawMessage   `json:"-"`
+}
+
+// UnmarshalJSON preserves the exact JSON object for `tools` so signed bundles containing
+// opaque tool entries verify identically without schema coupling.
+func (r *PolicyRule) UnmarshalJSON(data []byte) error {
+	type policyRuleAlias PolicyRule
+	var alias policyRuleAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*r = PolicyRule(alias)
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawMap); err == nil {
+		if rawTools, ok := rawMap["tools"]; ok && len(bytes.TrimSpace(rawTools)) > 0 {
+			var buf bytes.Buffer
+			if json.Compact(&buf, rawTools) == nil {
+				r.rawTools = json.RawMessage(buf.Bytes())
+			}
+		}
+	}
+	return nil
+}
+
+// MarshalJSON preserves raw `tools` JSON when decoded from a signed bundle.
+func (r PolicyRule) MarshalJSON() ([]byte, error) {
+	if len(r.rawTools) == 0 {
+		type policyRuleAlias PolicyRule
+		return json.Marshal(policyRuleAlias(r))
+	}
+	type policyRuleWithRawTools struct {
+		AllowedTools     []string                   `json:"allowed_tools"`
+		BlockedSyscalls  []string                   `json:"blocked_syscalls"`
+		RestrictedPaths  []string                   `json:"restricted_paths"`
+		RequiredTiers    map[string]string          `json:"required_tiers"`
+		BlockLoopbackNet bool                       `json:"block_loopback_net"`
+		Policies         map[string]json.RawMessage `json:"policies,omitempty"`
+		Tools            json.RawMessage            `json:"tools"`
+	}
+	return json.Marshal(policyRuleWithRawTools{
+		AllowedTools:     r.AllowedTools,
+		BlockedSyscalls:  r.BlockedSyscalls,
+		RestrictedPaths:  r.RestrictedPaths,
+		RequiredTiers:    r.RequiredTiers,
+		BlockLoopbackNet: r.BlockLoopbackNet,
+		Policies:         r.Policies,
+		Tools:            r.rawTools,
+	})
 }
 
 // PolicyBundle represents an immutable, signed organizational policy package.
@@ -306,8 +358,59 @@ type PolicyBundle struct {
 	Policies        map[string]json.RawMessage `json:"policies,omitempty"`
 	// Deprecated: prefer opaque Policies map[string]json.RawMessage (EPVP v1).
 	Toolchain       *ToolchainPolicies         `json:"toolchain,omitempty"`
+	rawToolchain    json.RawMessage            `json:"-"`
 	SignerPublicKey []byte                     `json:"signer_public_key"`
 	Signature       []byte                     `json:"signature,omitempty"`
+}
+
+// UnmarshalJSON preserves the exact JSON object for `toolchain` when present in a signed bundle.
+func (p *PolicyBundle) UnmarshalJSON(data []byte) error {
+	type policyBundleAlias PolicyBundle
+	var alias policyBundleAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*p = PolicyBundle(alias)
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawMap); err == nil {
+		if rawTC, ok := rawMap["toolchain"]; ok && len(bytes.TrimSpace(rawTC)) > 0 && string(bytes.TrimSpace(rawTC)) != "null" {
+			var buf bytes.Buffer
+			if json.Compact(&buf, rawTC) == nil {
+				p.rawToolchain = json.RawMessage(buf.Bytes())
+			}
+		}
+	}
+	return nil
+}
+
+// MarshalJSON preserves raw `toolchain` JSON when decoded from a signed bundle.
+func (p PolicyBundle) MarshalJSON() ([]byte, error) {
+	if len(p.rawToolchain) == 0 {
+		type policyBundleAlias PolicyBundle
+		return json.Marshal(policyBundleAlias(p))
+	}
+	type policyBundleWithRawToolchain struct {
+		TenantID        string                     `json:"tenant_id"`
+		Version         int64                      `json:"version"`
+		CreatedAt       time.Time                  `json:"created_at"`
+		ValidUntil      time.Time                  `json:"valid_until"`
+		Rule            PolicyRule                 `json:"rule"`
+		Policies        map[string]json.RawMessage `json:"policies,omitempty"`
+		Toolchain       json.RawMessage            `json:"toolchain,omitempty"`
+		SignerPublicKey []byte                     `json:"signer_public_key"`
+		Signature       []byte                     `json:"signature,omitempty"`
+	}
+	return json.Marshal(policyBundleWithRawToolchain{
+		TenantID:        p.TenantID,
+		Version:         p.Version,
+		CreatedAt:       p.CreatedAt,
+		ValidUntil:      p.ValidUntil,
+		Rule:            p.Rule,
+		Policies:        p.Policies,
+		Toolchain:       p.rawToolchain,
+		SignerPublicKey: p.SignerPublicKey,
+		Signature:       p.Signature,
+	})
 }
 
 // EffectivePolicies returns the bundle's opaque per-tool JSON policy blocks.
@@ -357,11 +460,56 @@ const (
 	mldsa87SigSize    = 4627
 )
 
+func canonicalizePolicyMap(m map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	if m == nil {
+		return nil, nil
+	}
+	out := make(map[string]json.RawMessage, len(m))
+	for k, raw := range m {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			out[k] = raw
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return nil, fmt.Errorf("canonicalize policy %q: %w", k, err)
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return nil, fmt.Errorf("canonicalize policy %q: trailing JSON data", k)
+		}
+		canon, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalize policy %q: %w", k, err)
+		}
+		out[k] = canon
+	}
+	return out, nil
+}
+
 func canonicalDigest(bundle *PolicyBundle) ([]byte, error) {
 	clone := *bundle
 	clone.Signature = nil
 	clone.CreatedAt = clone.CreatedAt.UTC().Truncate(time.Second)
 	clone.ValidUntil = clone.ValidUntil.UTC().Truncate(time.Second)
+
+	if clone.Policies != nil {
+		canon, err := canonicalizePolicyMap(clone.Policies)
+		if err != nil {
+			return nil, err
+		}
+		clone.Policies = canon
+	}
+	if clone.Rule.Policies != nil {
+		canon, err := canonicalizePolicyMap(clone.Rule.Policies)
+		if err != nil {
+			return nil, err
+		}
+		clone.Rule.Policies = canon
+	}
 
 	data, err := json.Marshal(clone)
 	if err != nil {
@@ -378,6 +526,8 @@ func (p *PolicyBundle) Sign(privateKey *mldsa.PrivateKey) error {
 		return ErrMissingKey
 	}
 
+	p.rawToolchain = nil
+	p.Rule.rawTools = nil
 	p.CreatedAt = p.CreatedAt.UTC().Truncate(time.Second)
 	p.ValidUntil = p.ValidUntil.UTC().Truncate(time.Second)
 
@@ -702,35 +852,201 @@ func SavePolicyCache(cache *PolicyCache) error {
 	return writeAtomic0600(GetFabrialPolicyPath(), data)
 }
 
-// LoadCachedPolicy loads and verifies the locally cached policy bundle against any pinned authority keys.
-func LoadCachedPolicy() (*PolicyBundle, *ToolchainPolicies, error) {
-	path := filepath.Clean(GetFabrialPolicyPath())
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return nil, nil, fmt.Errorf("%w: refusing symlink policy cache", ErrSignatureInvalid)
+// CacheVerifyStatus classifies the state of ~/.fabrial/policy_cache.json and enrollment context.
+type CacheVerifyStatus string
+
+const (
+	CacheStatusStandalone      CacheVerifyStatus = "standalone"
+	CacheStatusVerified        CacheVerifyStatus = "verified"
+	CacheStatusMissingEnrolled CacheVerifyStatus = "missing_enrolled"
+	CacheStatusSymlink         CacheVerifyStatus = "symlink"
+	CacheStatusUnpinned        CacheVerifyStatus = "unpinned"
+	CacheStatusUntrusted       CacheVerifyStatus = "untrusted"
+	CacheStatusExpired         CacheVerifyStatus = "expired"
+	CacheStatusTampered        CacheVerifyStatus = "tampered"
+	CacheStatusCorrupt         CacheVerifyStatus = "corrupt"
+)
+
+// CachedPolicyReport captures the fail-closed verification outcome and provenance for policy_cache.json.
+type CachedPolicyReport struct {
+	Status          CacheVerifyStatus
+	PolicyPath      string
+	AuthPath        string
+	AuthorityPinned bool
+	PinSource       string // "FABRIAL_AUTHORITY_PUBKEY" | "auth_file" | ""
+	Bundle          *PolicyBundle
+	Toolchain       *ToolchainPolicies
+	Err             error
+}
+
+func readRegularFileConfined(path string, maxBytes int64) ([]byte, bool, error) {
+	clean := filepath.Clean(path)
+	lfi, err := os.Lstat(clean)
+	if err != nil {
+		return nil, false, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("%w: %s", ErrPolicyCacheSymlink, filepath.Base(clean))
+	}
+	if lfi.Size() > maxBytes {
+		return nil, false, fmt.Errorf("%w: file %s exceeds %d byte cap", ErrInvalidPolicyStructure, filepath.Base(clean), maxBytes)
+	}
+	absPath, err := filepath.Abs(clean)
+	if err != nil {
+		return nil, false, err
+	}
+	root, err := os.OpenRoot(filepath.Dir(absPath))
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+	f, err := root.Open(filepath.Base(absPath))
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil || !fdInfo.Mode().IsRegular() || fdInfo.Size() > maxBytes {
+		return nil, false, fmt.Errorf("%w: post-open verification failed for %s", ErrInvalidPolicyStructure, filepath.Base(clean))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, false, fmt.Errorf("%w: file %s exceeds %d byte cap", ErrInvalidPolicyStructure, filepath.Base(clean), maxBytes)
+	}
+	return data, false, nil
+}
+
+// InspectAndLoadCachedPolicy evaluates FABRIAL_POLICY_FILE and FABRIAL_AUTH_FILE fail-closed:
+//   - If neither exists: returns CacheStatusStandalone (standalone OSS workflow).
+//   - If FABRIAL_AUTH_FILE exists without policy_cache.json: fails closed with CacheStatusMissingEnrolled.
+//   - If policy_cache.json exists (including symlinks): requires regular non-symlink file, pinned authority
+//     key (FABRIAL_AUTHORITY_PUBKEY or FABRIAL_AUTH_FILE AuthorityPublicKey), valid ML-DSA-87 signature,
+//     trusted signer match, and unexpired ValidUntil.
+func InspectAndLoadCachedPolicy() CachedPolicyReport {
+	policyPath := filepath.Clean(GetFabrialPolicyPath())
+	authPath := filepath.Clean(GetFabrialAuthPath())
+	rep := CachedPolicyReport{
+		PolicyPath: policyPath,
+		AuthPath:   authPath,
 	}
 
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, err
+	_, authErr := os.Lstat(authPath)
+	authExists := authErr == nil
+	if authErr != nil && !os.IsNotExist(authErr) {
+		rep.Status = CacheStatusCorrupt
+		rep.Err = fmt.Errorf("%w: cannot stat auth file: %v", ErrInvalidPolicyStructure, authErr)
+		return rep
+	}
+	var diskAuth *FabrialAuthContext
+	if authExists {
+		rawAuth, isSym, readErr := readRegularFileConfined(authPath, maxPolicyHTTPBytes)
+		if isSym {
+			rep.Status = CacheStatusSymlink
+			rep.Err = fmt.Errorf("%w: refusing symlink or non-regular auth file", ErrPolicyCacheSymlink)
+			return rep
+		}
+		if readErr != nil {
+			rep.Status = CacheStatusCorrupt
+			rep.Err = fmt.Errorf("%w: unreadable auth file: %v", ErrInvalidPolicyStructure, readErr)
+			return rep
+		}
+		var parsedAuth FabrialAuthContext
+		if jErr := json.Unmarshal(rawAuth, &parsedAuth); jErr != nil {
+			rep.Status = CacheStatusCorrupt
+			rep.Err = fmt.Errorf("%w: malformed auth file JSON", ErrInvalidPolicyStructure)
+			return rep
+		}
+		diskAuth = &parsedAuth
+	}
+
+	_, polErr := os.Lstat(policyPath)
+	if polErr != nil {
+		if os.IsNotExist(polErr) {
+			if authExists {
+				rep.Status = CacheStatusMissingEnrolled
+				rep.Err = ErrPolicyCacheMissing
+				return rep
+			}
+			rep.Status = CacheStatusStandalone
+			return rep
+		}
+		rep.Status = CacheStatusCorrupt
+		rep.Err = fmt.Errorf("%w: cannot stat policy cache: %v", ErrInvalidPolicyStructure, polErr)
+		return rep
+	}
+
+	data, isSym, readErr := readRegularFileConfined(policyPath, maxPolicyHTTPBytes)
+	if isSym {
+		rep.Status = CacheStatusSymlink
+		rep.Err = fmt.Errorf("%w: refusing symlink policy cache", ErrSignatureInvalid)
+		return rep
+	}
+	if readErr != nil {
+		rep.Status = CacheStatusCorrupt
+		rep.Err = readErr
+		return rep
 	}
 
 	var cache PolicyCache
 	if err := json.Unmarshal(data, &cache); err != nil {
-		return nil, nil, err
+		rep.Status = CacheStatusCorrupt
+		rep.Err = fmt.Errorf("%w: malformed policy cache JSON", ErrInvalidPolicyStructure)
+		return rep
 	}
-
 	if cache.Bundle == nil {
-		return nil, nil, errors.New("policy cache has nil bundle")
+		rep.Status = CacheStatusCorrupt
+		rep.Err = fmt.Errorf("%w: policy cache has nil bundle", ErrInvalidPolicyStructure)
+		return rep
 	}
 
-	trustedKeys, err := resolvePinnedAuthorityKeys(nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+	var trustedKeys []*mldsa.PublicKey
+	if envPub := strings.TrimSpace(os.Getenv("FABRIAL_AUTHORITY_PUBKEY")); envPub != "" {
+		keys, err := ParseAuthorityPublicKeys(envPub)
+		if err != nil {
+			rep.Status = CacheStatusUnpinned
+			rep.Err = fmt.Errorf("%w: %w", ErrAuthorityKeyUnpinned, err)
+			return rep
+		}
+		trustedKeys = keys
+		rep.AuthorityPinned = true
+		rep.PinSource = "FABRIAL_AUTHORITY_PUBKEY"
+	} else if diskAuth != nil && strings.TrimSpace(diskAuth.AuthorityPublicKey) != "" {
+		keys, err := ParseAuthorityPublicKeys(diskAuth.AuthorityPublicKey)
+		if err != nil {
+			rep.Status = CacheStatusUnpinned
+			rep.Err = fmt.Errorf("%w: %w", ErrAuthorityKeyUnpinned, err)
+			return rep
+		}
+		trustedKeys = keys
+		rep.AuthorityPinned = true
+		rep.PinSource = "auth_file"
+	}
+
+	if len(trustedKeys) == 0 {
+		rep.Status = CacheStatusUnpinned
+		rep.Err = ErrAuthorityKeyUnpinned
+		return rep
 	}
 
 	valid, err := cache.Bundle.VerifyWithTrustedKeys(trustedKeys...)
 	if err != nil || !valid {
-		return nil, nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+		if errors.Is(err, ErrUntrustedSigner) {
+			rep.Status = CacheStatusUntrusted
+			rep.Err = fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+			return rep
+		}
+		rep.Status = CacheStatusTampered
+		rep.Err = fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+		return rep
+	}
+
+	if cache.Bundle.IsExpired(time.Now()) {
+		rep.Status = CacheStatusExpired
+		rep.Err = fmt.Errorf("%w: %w", ErrSignatureInvalid, ErrPolicyExpired)
+		return rep
 	}
 
 	switch {
@@ -742,5 +1058,20 @@ func LoadCachedPolicy() (*PolicyBundle, *ToolchainPolicies, error) {
 		cache.Toolchain = &tc
 	}
 
-	return cache.Bundle, cache.Toolchain, nil
+	rep.Status = CacheStatusVerified
+	rep.Bundle = cache.Bundle
+	rep.Toolchain = cache.Toolchain
+	return rep
+}
+
+// LoadCachedPolicy loads and verifies the locally cached policy bundle against a pinned authority key.
+func LoadCachedPolicy() (*PolicyBundle, *ToolchainPolicies, error) {
+	rep := InspectAndLoadCachedPolicy()
+	if rep.Err != nil {
+		return nil, nil, rep.Err
+	}
+	if rep.Status == CacheStatusStandalone {
+		return nil, nil, os.ErrNotExist
+	}
+	return rep.Bundle, rep.Toolchain, nil
 }
