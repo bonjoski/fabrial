@@ -40,8 +40,8 @@ type WorkloadLease struct {
 	AcquiredAt  time.Time `json:"acquired_at"`
 	Release     func()    `json:"-"`
 	released    atomic.Bool
-	slotFile    *os.File
-	sessionFile *os.File
+	slotFile    *slotLock
+	sessionFile *slotLock
 }
 
 // QueueStatus reports current utilization of the microVM pool.
@@ -185,7 +185,7 @@ func (q *MicroVMQueue) ensureLockDir() error {
 	return nil
 }
 
-func (q *MicroVMQueue) tryAcquireFlockSlot(sessionID string) (int, *os.File, *os.File, error) {
+func (q *MicroVMQueue) tryAcquireFlockSlot(sessionID string) (int, *slotLock, *slotLock, error) {
 	if err := q.ensureLockDir(); err != nil {
 		return -1, nil, nil, err
 	}
@@ -193,7 +193,7 @@ func (q *MicroVMQueue) tryAcquireFlockSlot(sessionID string) (int, *os.File, *os
 	// 1. Cross-process per-session quota check
 	sum := sha512.Sum512([]byte(sessionID))
 	sessPrefix := hex.EncodeToString(sum[:8])
-	var sessFile *os.File
+	var sessFile *slotLock
 	for i := 0; i < q.perSessionLimit; i++ {
 		p := filepath.Join(q.lockDir, fmt.Sprintf("sess-%s-%d.lock", sessPrefix, i))
 		f, ok, err := tryLockSlotFile(p)
@@ -328,7 +328,7 @@ func (q *MicroVMQueue) AcquireSlot(ctx context.Context, req WorkloadRequest) (*W
 	}
 }
 
-func (q *MicroVMQueue) registerLeaseLocked(sessionID string, slotIdx int, slotFile, sessFile *os.File) *WorkloadLease {
+func (q *MicroVMQueue) registerLeaseLocked(sessionID string, slotIdx int, slotFile, sessFile *slotLock) *WorkloadLease {
 	leaseID := generateLeaseID()
 	lease := &WorkloadLease{
 		LeaseID:     leaseID,

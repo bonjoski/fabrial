@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/bonjoski/kit/dsse"
 )
 
 const (
@@ -68,14 +70,9 @@ func (s *LocalMLDSA87Signer) SignDSSE(pae []byte) (string, []byte, error) {
 	return s.KeyID, sig, nil
 }
 
-// PAE computes the DSSE Pre-Authentication Encoding per specification:
-// "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
+// PAE computes the DSSE Pre-Authentication Encoding via github.com/bonjoski/kit/dsse.
 func PAE(payloadType string, payload []byte) []byte {
-	prefix := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
-	out := make([]byte, 0, len(prefix)+len(payload))
-	out = append(out, prefix...)
-	out = append(out, payload...)
-	return out
+	return dsse.ComputePAE(payloadType, payload)
 }
 
 // SignEnvelope validates a BLPR Statement, serializes it, computes the DSSE PAE,

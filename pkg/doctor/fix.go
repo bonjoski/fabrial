@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/airlock/pkg/secrets"
-	"github.com/bonjoski/fabrial/internal/fsconfine"
+	"github.com/bonjoski/kit/fsconfine"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/router"
 )
@@ -396,7 +396,7 @@ func (f *Fixer) fixAegisbox(ctx context.Context) []FixAction {
 			} else {
 				details := sock
 				logPath := filepath.Join(aegisDir, "aegisboxd.log")
-				if data, lErr := fsconfine.ReadConfinedRegularFile(logPath, 1<<20, nil); lErr == nil && len(data) > 0 {
+				if data, lErr := fsconfine.ReadConfinedFileBounded(logPath, 1<<20); lErr == nil && len(data) > 0 {
 					lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 					if len(lines) > 0 {
 						details = fmt.Sprintf("%s (log: %s)", sock, lines[len(lines)-1])

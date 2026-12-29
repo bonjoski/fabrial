@@ -3,34 +3,43 @@
 package queue
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"os"
+	"runtime"
 
-	"golang.org/x/sys/unix"
+	"github.com/bonjoski/kit/uds"
 )
 
-func tryLockSlotFile(path string) (*os.File, bool, error) {
-	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, false, fmt.Errorf("open lock file %s: %w", path, err)
-	}
-
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = unix.Close(fd)
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("flock %s: %w", path, err)
-	}
-
-	return os.NewFile(uintptr(fd), path), true, nil
+type slotLock struct {
+	lock *uds.FileLock
 }
 
-func unlockSlotFile(f *os.File) {
-	if f == nil {
+func tryLockSlotFile(path string) (*slotLock, bool, error) {
+	var (
+		lock *uds.FileLock
+		err  error
+	)
+	// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
+	for attempt := 0; attempt < 5; attempt++ {
+		lock, err = uds.LockFile(context.Background(), path, uds.LockOptions{NonBlocking: true})
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		runtime.Gosched()
+	}
+	if err != nil {
+		if errors.Is(err, uds.ErrLockBusy) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return &slotLock{lock: lock}, true, nil
+}
+
+func unlockSlotFile(l *slotLock) {
+	if l == nil || l.lock == nil {
 		return
 	}
-	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
-	_ = f.Close()
+	_ = l.lock.Unlock()
 }

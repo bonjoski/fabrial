@@ -14,7 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bonjoski/fabrial/internal/fsconfine"
+	"github.com/bonjoski/kit/fsconfine"
+	"github.com/bonjoski/kit/proc"
 	"github.com/bonjoski/fabrial/pkg/doctor"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/procident"
@@ -105,9 +106,13 @@ func (osExecEngine) StartProcess(bin string, args []string, logFile string) (int
 }
 
 func (osExecEngine) RunCommand(bin string, args []string) error {
-	cmd := exec.Command(bin, args...)
-	procident.ConfigureChildProcGroup(cmd)
-	return cmd.Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := proc.Run(ctx, bin, args, proc.Options{
+		Setpgid:   true,
+		WaitDelay: 5 * time.Second,
+	})
+	return err
 }
 
 // Supervisor orchestrates start, stop, and status operations for resident security daemons.
@@ -565,7 +570,7 @@ func readPIDRecord(path string) (int, int64, error) {
 	if path == "" {
 		return 0, 0, nil
 	}
-	data, err := fsconfine.ReadConfinedRegularFile(path, 256, func(fi os.FileInfo) error {
+	data, err := fsconfine.ReadConfinedRegularFileWithCheck(path, 256, func(fi os.FileInfo) error {
 		if runtime.GOOS != "windows" && fi.Mode().Perm()&0022 != 0 {
 			return fmt.Errorf("insecure permissions (%04o) on PID file %s: must not be group/other writable", fi.Mode().Perm(), path)
 		}

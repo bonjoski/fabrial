@@ -4,15 +4,25 @@
 package integration
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/bonjoski/fabrial/pkg/pillars"
+	"github.com/bonjoski/kit/proc"
 )
+
+func runSC(scPath string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := proc.Run(ctx, scPath, args, proc.Options{MaxStdoutBytes: 1 << 20, MaxStderrBytes: 64 << 10})
+	return res.Stdout, err
+}
 
 // SuperEngineeringConfig represents the .super.engineering/config.json schema.
 type SuperEngineeringConfig struct {
@@ -315,8 +325,7 @@ func SuperEngineeringGlobal() (*Result, error) {
 	}
 
 	// 1. Get existing global commands to ensure idempotency and deduplication
-	listCmd := exec.Command(scPath, "commands", "list", "--scope", "global", "--json")
-	out, err := listCmd.Output()
+	out, err := runSC(scPath, "commands", "list", "--scope", "global", "--json")
 	existingByName := make(map[string][]scCmdInfo)
 	if err == nil {
 		var listResp struct {
@@ -343,7 +352,7 @@ func SuperEngineeringGlobal() (*Result, error) {
 		if entries, exists := existingByName[depName]; exists {
 			for _, entry := range entries {
 				if entry.ID != "" {
-					if delErr := exec.Command(scPath, "commands", "delete", entry.ID, "--scope", "global").Run(); delErr == nil {
+					if _, delErr := runSC(scPath, "commands", "delete", entry.ID, "--scope", "global"); delErr == nil {
 						result.CommandsRemoved = append(result.CommandsRemoved, depName)
 					}
 				}
@@ -358,9 +367,7 @@ func SuperEngineeringGlobal() (*Result, error) {
 			// Keep entries[0], delete entries[1:]
 			for _, dup := range entries[1:] {
 				if dup.ID != "" {
-					if delErr := exec.Command(scPath, "commands", "delete", dup.ID, "--scope", "global").Run(); delErr != nil {
-						// Best-effort duplicate cleanup
-					}
+					_, _ = runSC(scPath, "commands", "delete", dup.ID, "--scope", "global") // Best-effort duplicate cleanup
 				}
 			}
 			existingByName[name] = entries[:1]
@@ -394,8 +401,7 @@ func SuperEngineeringGlobal() (*Result, error) {
 				} else {
 					updateArgs = append(updateArgs, "--no-auto-submit")
 				}
-				cmd := exec.Command(scPath, updateArgs...)
-				if err := cmd.Run(); err == nil {
+				if _, err := runSC(scPath, updateArgs...); err == nil {
 					result.CommandsUpdated = append(result.CommandsUpdated, def.Name)
 				}
 			}
@@ -410,16 +416,14 @@ func SuperEngineeringGlobal() (*Result, error) {
 			if def.AutoSubmit {
 				args = append(args, "--auto-submit")
 			}
-			cmd := exec.Command(scPath, args...)
-			if err := cmd.Run(); err == nil {
+			if _, err := runSC(scPath, args...); err == nil {
 				result.CommandsAdded = append(result.CommandsAdded, def.Name)
 			}
 		}
 	}
 
 	// 3. Register user fallback scripts
-	setupCmd := exec.Command(scPath, "project", "scripts", "set", "setup", "fabrial doctor", "--scope", "user")
-	if err := setupCmd.Run(); err == nil {
+	if _, err := runSC(scPath, "project", "scripts", "set", "setup", "fabrial doctor", "--scope", "user"); err == nil {
 		result.SetupAdded = append(result.SetupAdded, "fabrial doctor (user fallback)")
 	}
 

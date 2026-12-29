@@ -6,16 +6,20 @@ import (
 	"os"
 )
 
-func tryLockSlotFile(path string) (*os.File, bool, error) {
+type slotLock struct {
+	file *os.File
+}
+
+func tryLockSlotFile(path string) (*slotLock, bool, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, false, err
 	}
-	return f, true, nil
+	return &slotLock{file: f}, true, nil
 }
 
-func unlockSlotFile(f *os.File) {
-	if f != nil {
-		_ = f.Close()
+func unlockSlotFile(l *slotLock) {
+	if l != nil && l.file != nil {
+		_ = l.file.Close()
 	}
 }

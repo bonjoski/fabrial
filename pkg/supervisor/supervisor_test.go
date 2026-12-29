@@ -119,3 +119,15 @@ func TestSupervisor_QueryStatus_ReportsRunningWhenHealthy(t *testing.T) {
 		t.Errorf("expected StateRunning for healthy service, got %v", st.State)
 	}
 }
+
+func TestRunCommand_ExecutesViaKitProc(t *testing.T) {
+	eng := osExecEngine{}
+	if runtime.GOOS != "windows" {
+		if err := eng.RunCommand("/usr/bin/true", nil); err != nil {
+			t.Fatalf("expected /usr/bin/true to succeed, got %v", err)
+		}
+	}
+	if err := eng.RunCommand(filepath.Join(t.TempDir(), "nonexistent-bin"), nil); err == nil {
+		t.Fatal("expected error on missing binary")
+	}
+}

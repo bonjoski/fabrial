@@ -3,33 +3,43 @@
 package session
 
 import (
+	"context"
+	"errors"
 	"os"
-	"syscall"
+	"runtime"
+
+	"github.com/bonjoski/kit/uds"
 )
 
-// FileLock represents an advisory OS-level inter-process file lock.
+// FileLock represents an advisory OS-level inter-process file lock backed by github.com/bonjoski/kit/uds.
 type FileLock struct {
-	file *os.File
+	lock *uds.FileLock
 }
 
-// AcquireFileLock acquires an exclusive advisory lock using syscall.Flock.
+// AcquireFileLock acquires an exclusive advisory flock inside an os.OpenRoot-confined directory.
 func AcquireFileLock(lockPath string) (*FileLock, error) {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	var (
+		lock *uds.FileLock
+		err  error
+	)
+	// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
+	for attempt := 0; attempt < 5; attempt++ {
+		lock, err = uds.LockFile(context.Background(), lockPath, uds.LockOptions{})
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		runtime.Gosched()
+	}
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return &FileLock{file: f}, nil
+	return &FileLock{lock: lock}, nil
 }
 
 // Release releases the advisory flock and closes the lockfile descriptor.
 func (l *FileLock) Release() error {
-	if l == nil || l.file == nil {
+	if l == nil || l.lock == nil {
 		return nil
 	}
-	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
-	return l.file.Close()
+	return l.lock.Unlock()
 }

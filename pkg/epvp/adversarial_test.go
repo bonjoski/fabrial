@@ -266,3 +266,31 @@ func FuzzValidateBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestValidate_RequiredTiersErrorCapAndFailClosed(t *testing.T) {
+	secretKey := "sk-live-SUPERSECRET1234567890"
+	_, _, err := LoadFromEnvValue(`{"default_tier":"airlock","required_tiers":{"`+secretKey+`":"invalid"}}`, true)
+	if err == nil {
+		t.Fatal("expected invalid required_tiers enum rejection")
+	}
+	if strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("error leaked secret-prefixed required_tiers key %q: %v", secretKey, err)
+	}
+
+	var b strings.Builder
+	b.WriteString(`{"default_tier":"airlock","required_tiers":{`)
+	for i := range 100 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`"cmd`)
+		b.WriteString(string(rune('a' + i%26)))
+		b.WriteString(string(rune('0' + i/26)))
+		b.WriteString(`":"invalid"`)
+	}
+	b.WriteString(`}}`)
+	errs, _ := ValidatePolicyBlock([]byte(b.String()))
+	if len(errs) == 0 || len(errs) > 64 {
+		t.Fatalf("expected capped error count in (0, 64], got %d", len(errs))
+	}
+}

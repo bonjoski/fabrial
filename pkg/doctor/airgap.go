@@ -178,7 +178,12 @@ func defaultAirgapCommandRunner(maxBytes int64) AirgapCommandRunner {
 		maxBytes = DefaultAirgapMaxOutputBytes
 	}
 	return func(ctx context.Context, bin string, args []string, env []string) AirgapCommandResult {
-		cmd := exec.Command(bin, args...)
+		cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204 -- caller supplies vetted pillar/probe command and args
+		cmd.WaitDelay = 5 * time.Second
+		cmd.Cancel = func() error {
+			terminateAirgapCmdProcessGroup(cmd)
+			return nil
+		}
 		cmd.Env = env
 		configureAirgapCmdProcessGroup(cmd)
 

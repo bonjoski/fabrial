@@ -151,3 +151,33 @@ func TestAdversarial_ShellEvalInjectionFuzzing(t *testing.T) {
 
 	t.Log("PASS: All 10 hostile shell injection payloads sanitized; zero command execution under /bin/sh eval")
 }
+
+func TestAcquireFileLock_ConcurrentCreate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "locks")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "concurrent.lock")
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lk, err := AcquireFileLock(lockPath)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+			if err := lk.Release(); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent AcquireFileLock failed: %v", err)
+	}
+}

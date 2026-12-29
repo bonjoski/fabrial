@@ -421,3 +421,19 @@ func TestAirgapAudit_MultiAgentConcurrency_N8_Race(t *testing.T) {
 		t.Fatalf("concurrent N=8 worker failed: %v", err)
 	}
 }
+
+func TestDefaultAirgapCommandRunner_CancelProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix process-group cancellation test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := defaultAirgapCommandRunner(1024)(ctx, "/bin/sh", []string{"-c", "sleep 5"}, os.Environ())
+	if !res.TimedOut {
+		t.Fatalf("expected TimedOut=true, got %+v", res)
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("expected fast process-group cancellation, took %v", elapsed)
+	}
+}

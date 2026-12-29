@@ -5,7 +5,9 @@ controls:
     badge: fs_confinement
   - match: fsconfine.WriteConfinedFileAtomic
     badge: fs_confinement
-  - match: fsconfine.ReadConfinedRegularFile
+  - match: fsconfine.ReadConfinedFileBounded
+    badge: fs_confinement
+  - match: fsconfine.ReadConfinedRegularFileWithCheck
     badge: fs_confinement
   - match: fsconfine.RemoveConfinedFile
     badge: fs_confinement
