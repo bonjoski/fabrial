@@ -239,3 +239,130 @@ func TestServer_SocketLifecycle(t *testing.T) {
 		t.Fatalf("expected socket file to be unlinked after shutdown")
 	}
 }
+
+func TestServer_StopDoesNotHoldLockAndTracksServeErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	tmpDir := t.TempDir()
+	sockDir, err := os.MkdirTemp("", "fab-srv-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+	tokPath := filepath.Join(tmpDir, "server.token")
+
+	// 1. Unstarted Stop must not delete a regular file at SocketPath.
+	regularPath := filepath.Join(sockDir, "keep.file")
+	if err := os.WriteFile(regularPath, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unstarted := NewServer(Config{SocketPath: regularPath, TokenPath: tokPath})
+	if err := unstarted.Stop(context.Background()); err != nil {
+		t.Fatalf("unstarted Stop: %v", err)
+	}
+	if _, err := os.Stat(regularPath); err != nil {
+		t.Fatalf("unstarted Stop deleted non-socket regular file: %v", err)
+	}
+
+	// 2. Partial Start failure (occupied TCP port) must roll back Unix listener and allow retry.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{
+		SocketPath: sockPath,
+		TCPAddr:    occupied.Addr().String(),
+		TokenPath:  tokPath,
+	})
+	if err := srv.Start(context.Background()); err == nil {
+		t.Fatal("expected Start to fail on occupied TCP port")
+	}
+	_ = occupied.Close()
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("retry Start after rollback failed: %v", err)
+	}
+
+	// 3. Connect an active SSE stream and verify Stop shuts it down promptly via run.done.
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	sseReq, err := http.NewRequest(http.MethodGet, "http://unix/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseResp, err := httpClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE connect: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop with active SSE: %v", err)
+	}
+	if err := srv.Stop(stopCtx); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+
+	// 4. Restart after Stop works cleanly without WaitGroup or sync.Once races.
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("restart Start: %v", err)
+	}
+	if err := srv.Stop(stopCtx); err != nil {
+		t.Fatalf("restart Stop: %v", err)
+	}
+}
+
+func TestServer_StopPreservesReplacedSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	tmpDir := t.TempDir()
+	sockDir, err := os.MkdirTemp("", "fab-rep-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "s.sock")
+	tokPath := filepath.Join(tmpDir, "server.token")
+
+	srv := NewServer(Config{SocketPath: sockPath, TokenPath: tokPath})
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Replace sockPath on disk with a different Unix socket owned by a replacement listener.
+	movedPath := filepath.Join(sockDir, "old.sock")
+	if err := os.Rename(sockPath, movedPath); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	replLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("replacement net.Listen: %v", err)
+	}
+	defer replLn.Close()
+	replInfo, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("replacement Lstat: %v", err)
+	}
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	afterInfo, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("Stop unlinked replacement socket: %v", err)
+	}
+	if !os.SameFile(replInfo, afterInfo) {
+		t.Fatal("replacement socket inode changed after Stop")
+	}
+}

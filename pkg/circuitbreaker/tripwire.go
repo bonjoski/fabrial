@@ -20,7 +20,10 @@ import (
 	"github.com/bonjoski/fabrial/pkg/procident"
 )
 
-const maxAlertFrameBytes = 64 << 10 // 64 KiB maximum JSONL alert frame size
+const (
+	maxAlertFrameBytes = 64 << 10 // 64 KiB maximum JSONL alert frame size
+	maxTripwireConns   = 64
+)
 
 // TripHook is a callback function invoked whenever the circuit breaker trips.
 type TripHook func(result *TripResult)
@@ -48,13 +51,18 @@ type registeredProc struct {
 // Tripwire represents the Fabrial circuit breaker monitoring Argus alerts and
 // enforcing sub-3ms process freezes and credential revocations.
 type Tripwire struct {
+	lifecycleMu  sync.Mutex
 	mu           sync.RWMutex
 	opts         TripwireOptions
 	revoker      *Revoker
 	listener     net.Listener
+	sockInfo     os.FileInfo
 	clientConn   net.Conn
+	conns        map[net.Conn]struct{}
 	active       bool
 	stopCh       chan struct{}
+	wg           sync.WaitGroup
+	errCh        chan error
 	trippedCount atomic.Int64
 	lastResult   *TripResult
 	hooks        []TripHook
@@ -84,6 +92,8 @@ func NewTripwire(opts ...TripwireOptions) *Tripwire {
 			ConjoinerSocket: opt.ConjoinerSocket,
 		}),
 		stopCh:      make(chan struct{}),
+		conns:       make(map[net.Conn]struct{}),
+		errCh:       make(chan error, 4),
 		hooks:       make([]TripHook, 0, 4),
 		sessionPIDs: make(map[string][]registeredProc),
 	}
@@ -153,15 +163,24 @@ func (tw *Tripwire) UnregisterSessionPID(sessionID string, pid int) {
 	}
 }
 
+// Errors returns a buffered channel receiving unexpected accept/serve errors.
+func (tw *Tripwire) Errors() <-chan error {
+	return tw.errCh
+}
+
 // Start begins listening on or connecting to a verified 0600 argus.sock.
 func (tw *Tripwire) Start(_ context.Context) error {
+	tw.lifecycleMu.Lock()
+	defer tw.lifecycleMu.Unlock()
+
 	tw.mu.Lock()
 	if tw.active {
 		tw.mu.Unlock()
 		return nil
 	}
 	tw.active = true
-	tw.stopCh = make(chan struct{})
+	stopCh := make(chan struct{})
+	tw.stopCh = stopCh
 	sockPath := tw.opts.SocketPath
 	tw.mu.Unlock()
 
@@ -185,7 +204,13 @@ func (tw *Tripwire) Start(_ context.Context) error {
 					return failStart(fmt.Errorf("tripwire peer UID verification failed on %s: %w", sockPath, peerErr))
 				}
 				tw.mu.Lock()
+				if !tw.active {
+					tw.mu.Unlock()
+					_ = conn.Close()
+					return errors.New("tripwire stopped during startup")
+				}
 				tw.clientConn = conn
+				tw.wg.Add(1)
 				tw.mu.Unlock()
 				go tw.readLoop(conn)
 				return nil
@@ -211,46 +236,117 @@ func (tw *Tripwire) Start(_ context.Context) error {
 	if err != nil {
 		return failStart(fmt.Errorf("failed to bind circuit breaker tripwire socket %s: %w", sockPath, err))
 	}
+	if ul, ok := l.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(sockPath, 0600); err != nil {
 		_ = l.Close()
 		return failStart(fmt.Errorf("failed to enforce 0600 mode on tripwire socket %s: %w", sockPath, err))
 	}
 
+	sockInfo, statErr := os.Lstat(sockPath)
+	if statErr != nil {
+		_ = l.Close()
+		return failStart(fmt.Errorf("failed to stat tripwire socket %s: %w", sockPath, statErr))
+	}
+
+	// Drain stale errors from any previous run.
+	for {
+		select {
+		case <-tw.errCh:
+		default:
+			goto twDrained
+		}
+	}
+twDrained:
+
 	tw.mu.Lock()
+	if !tw.active {
+		tw.mu.Unlock()
+		_ = l.Close()
+		if fi, err := os.Lstat(sockPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode()&os.ModeSocket != 0 && os.SameFile(fi, sockInfo) {
+			_ = os.Remove(sockPath)
+		}
+		return errors.New("tripwire stopped during startup")
+	}
 	tw.listener = l
+	tw.sockInfo = sockInfo
+	tw.wg.Add(1)
 	tw.mu.Unlock()
 
-	go tw.acceptLoop(l)
+	go tw.acceptLoop(l, stopCh)
 
 	return nil
 }
 
-func (tw *Tripwire) acceptLoop(l net.Listener) {
+func (tw *Tripwire) acceptLoop(l net.Listener, stopCh <-chan struct{}) {
+	defer tw.wg.Done()
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := l.Accept()
 		if err != nil {
 			select {
-			case <-tw.stopCh:
+			case <-stopCh:
 				return
 			default:
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
-				continue
+				if isTransientAcceptError(err) {
+					timer := time.NewTimer(backoff)
+					select {
+					case <-stopCh:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					if backoff < 250*time.Millisecond {
+						backoff *= 2
+						if backoff > 250*time.Millisecond {
+							backoff = 250 * time.Millisecond
+						}
+					}
+					continue
+				}
+				// Keep tw.active and tw.listener intact so tw.Stop() runs full teardown
+				// (closing active conns, waiting on tw.wg, and inode-verified socket unlink).
+				_ = l.Close()
+				select {
+				case tw.errCh <- err:
+				default:
+				}
+				return
 			}
 		}
+		backoff = 5 * time.Millisecond
 
 		if err := procident.VerifyUnixPeerUID(conn); err != nil {
 			_ = conn.Close()
 			continue
 		}
 
+		tw.mu.Lock()
+		if !tw.active || len(tw.conns) >= maxTripwireConns {
+			tw.mu.Unlock()
+			_ = conn.Close()
+			continue
+		}
+		tw.conns[conn] = struct{}{}
+		tw.wg.Add(1)
+		tw.mu.Unlock()
+
 		go tw.readLoop(conn)
 	}
 }
 
 func (tw *Tripwire) readLoop(conn net.Conn) {
-	defer conn.Close()
+	defer tw.wg.Done()
+	defer func() {
+		tw.mu.Lock()
+		delete(tw.conns, conn)
+		tw.mu.Unlock()
+		_ = conn.Close()
+	}()
 
 	lr := io.LimitReader(conn, maxAlertFrameBytes).(*io.LimitedReader)
 	reader := bufio.NewReaderSize(lr, 4096)
@@ -397,31 +493,53 @@ func (tw *Tripwire) writeForensicLog(res *TripResult) {
 	}
 }
 
-// Stop cleanly terminates the tripwire listener or client connection.
+// Stop cleanly terminates the tripwire listener or client connection without holding tw.mu across blocking I/O.
 func (tw *Tripwire) Stop() error {
+	tw.lifecycleMu.Lock()
+	defer tw.lifecycleMu.Unlock()
+
 	tw.mu.Lock()
 	if !tw.active {
 		tw.mu.Unlock()
 		return nil
 	}
 	tw.active = false
-	close(tw.stopCh)
+	stopCh := tw.stopCh
+	clientConn := tw.clientConn
+	tw.clientConn = nil
+	listener := tw.listener
+	tw.listener = nil
+	sockInfo := tw.sockInfo
+	tw.sockInfo = nil
+	conns := tw.conns
+	tw.conns = make(map[net.Conn]struct{})
+	sockPath := tw.opts.SocketPath
+	tw.mu.Unlock()
 
-	if tw.clientConn != nil {
-		_ = tw.clientConn.Close()
-		tw.clientConn = nil
+	close(stopCh)
+
+	if clientConn != nil {
+		_ = clientConn.Close()
 	}
-	if tw.listener != nil {
-		_ = tw.listener.Close()
-		tw.listener = nil
-		if fi, err := os.Lstat(tw.opts.SocketPath); err == nil && fi.Mode()&os.ModeSymlink == 0 {
-			if rmErr := os.Remove(tw.opts.SocketPath); rmErr != nil && !os.IsNotExist(rmErr) {
-				tw.mu.Unlock()
-				return fmt.Errorf("failed to remove tripwire socket %s: %w", tw.opts.SocketPath, rmErr)
+	if listener != nil {
+		_ = listener.Close()
+	}
+	for c := range conns {
+		_ = c.Close()
+	}
+
+	tw.wg.Wait()
+
+	if listener != nil && sockPath != "" && sockInfo != nil {
+		if fi, err := os.Lstat(sockPath); err == nil &&
+			fi.Mode()&os.ModeSymlink == 0 &&
+			fi.Mode()&os.ModeSocket != 0 &&
+			os.SameFile(fi, sockInfo) {
+			if rmErr := os.Remove(sockPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				return fmt.Errorf("failed to remove tripwire socket %s: %w", sockPath, rmErr)
 			}
 		}
 	}
-	tw.mu.Unlock()
 	return nil
 }
 

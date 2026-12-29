@@ -3,10 +3,12 @@ package circuitbreaker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -356,5 +358,163 @@ func TestAdversarial_ScopedCircuitBreaker_NoCollateralDamage(t *testing.T) {
 	// Check if cmd2 is still alive and responsive
 	if cmd2.ProcessState != nil && cmd2.ProcessState.Exited() {
 		t.Fatal("collateral damage: session 2 process was terminated by session 1 alert!")
+	}
+}
+
+func TestTripwire_StartStopNoGoroutineLeakAndErrorsChannel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	tmpDir, err := os.MkdirTemp("", "fab-tw-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+	sockPath := filepath.Join(tmpDir, "tw.sock")
+
+	tw := NewTripwire(TripwireOptions{SocketPath: sockPath})
+	if tw.Errors() == nil {
+		t.Fatal("expected non-nil Errors() channel")
+	}
+
+	if err := tw.Start(context.Background()); err != nil {
+		t.Fatalf("warmup Start: %v", err)
+	}
+	if err := tw.Stop(); err != nil {
+		t.Fatalf("warmup Stop: %v", err)
+	}
+
+	runtime.GC()
+	baseline := runtime.NumGoroutine()
+
+	for i := 0; i < 5; i++ {
+		if err := tw.Start(context.Background()); err != nil {
+			t.Fatalf("iter %d Start: %v", i, err)
+		}
+		// Keep client connection open across Stop() to exercise active-connection teardown.
+		conn, err := net.DialTimeout("unix", sockPath, time.Second)
+		if err != nil {
+			t.Fatalf("iter %d dial: %v", i, err)
+		}
+		if err := tw.Stop(); err != nil {
+			_ = conn.Close()
+			t.Fatalf("iter %d Stop: %v", i, err)
+		}
+		_ = conn.Close()
+	}
+
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseline {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("goroutine leak after Tripwire Start/Stop: baseline=%d after=%d", baseline, runtime.NumGoroutine())
+		case <-ticker.C:
+		}
+	}
+}
+
+type fatalOnceListener struct {
+	net.Listener
+	err     error
+	errOnce sync.Once
+	closed  chan struct{}
+}
+
+func (f *fatalOnceListener) Accept() (net.Conn, error) {
+	var retErr error
+	f.errOnce.Do(func() { retErr = f.err })
+	if retErr != nil {
+		return nil, retErr
+	}
+	<-f.closed
+	return nil, net.ErrClosed
+}
+
+func (f *fatalOnceListener) Close() error {
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
+	return f.Listener.Close()
+}
+
+func TestTripwire_FatalAcceptErrorAllowsCleanStopAndRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	tmpDir, err := os.MkdirTemp("", "fab-tw-fat-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+	sockPath := filepath.Join(tmpDir, "tw.sock")
+	rawLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ul, ok := rawLn.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	sockInfo, err := os.Lstat(sockPath)
+	if err != nil {
+		_ = rawLn.Close()
+		t.Fatal(err)
+	}
+	ln := &fatalOnceListener{
+		Listener: rawLn,
+		err:      errors.New("fatal accept boom"),
+		closed:   make(chan struct{}),
+	}
+
+	tw := NewTripwire(TripwireOptions{SocketPath: sockPath})
+	stopCh := make(chan struct{})
+	clientC, serverC := net.Pipe()
+	tw.mu.Lock()
+	tw.active = true
+	tw.stopCh = stopCh
+	tw.listener = ln
+	tw.sockInfo = sockInfo
+	tw.conns[serverC] = struct{}{}
+	tw.wg.Add(2)
+	tw.mu.Unlock()
+
+	go tw.readLoop(serverC)
+	go tw.acceptLoop(ln, stopCh)
+
+	select {
+	case gotErr := <-tw.Errors():
+		if gotErr == nil || gotErr.Error() != "fatal accept boom" {
+			t.Fatalf("unexpected error on Errors(): %v", gotErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fatal Accept error on Errors()")
+	}
+
+	// Stop() must still close active readLoop conns and join tw.wg.
+	if err := tw.Stop(); err != nil {
+		t.Fatalf("Stop after fatal accept: %v", err)
+	}
+	_ = clientC.Close()
+
+	// Seed a stale error and verify Start() drains it.
+	tw.errCh <- errors.New("stale error")
+	if err := tw.Start(context.Background()); err != nil {
+		t.Fatalf("restart Start: %v", err)
+	}
+	select {
+	case stale := <-tw.Errors():
+		t.Fatalf("expected stale error drained on Start(), got %v", stale)
+	default:
+	}
+	if err := tw.Stop(); err != nil {
+		t.Fatalf("restart Stop: %v", err)
 	}
 }

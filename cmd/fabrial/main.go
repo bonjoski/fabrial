@@ -1153,15 +1153,23 @@ func handleCircuitBreaker(args []string) {
 			},
 		})
 
-		ctx := context.Background()
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
 		if err := tw.Start(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "circuit-breaker: failed to start: %v\n", err)
 			os.Exit(1)
 		}
-		defer tw.Stop()
+		defer func() { _ = tw.Stop() }()
 
 		fmt.Println("✔ Circuit breaker tripwire active. Monitoring for Quarry telemetry kill signals...")
-		select {}
+		select {
+		case <-ctx.Done():
+			fmt.Println("\n💎 Shutting down circuit breaker tripwire...")
+		case err := <-tw.Errors():
+			fmt.Fprintf(os.Stderr, "circuit-breaker: fatal listener error: %v\n", err)
+			_ = tw.Stop()
+			os.Exit(1)
+		}
 
 	case "status":
 		fmt.Println("💎 Fabrial Circuit Breaker Status:")
@@ -1898,8 +1906,16 @@ func handleServe(args []string) {
 	fmt.Println(strings.Repeat("─", 65))
 	fmt.Println("Press Ctrl+C to shutdown.")
 
-	<-ctx.Done()
-	fmt.Println("\n💎 Shutting down Fabrial control plane...")
+	select {
+	case <-ctx.Done():
+		fmt.Println("\n💎 Shutting down Fabrial control plane...")
+	case err := <-srv.Errors():
+		fmt.Fprintf(os.Stderr, "fabrial serve: fatal listener error: %v\n", err)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Stop(stopCtx)
+		stopCancel()
+		os.Exit(1)
+	}
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer stopCancel()
 	_ = srv.Stop(stopCtx)

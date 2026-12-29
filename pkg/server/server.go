@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -65,17 +66,30 @@ func DefaultTokenPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("fabrial-%d", os.Getuid()), "server.token")
 }
 
+type serverDoneCtxKey struct{}
+
+type serverRun struct {
+	srv       *http.Server
+	done      chan struct{}
+	doneOnce  sync.Once
+	wg        sync.WaitGroup
+	sockPath  string
+	sockInfo  os.FileInfo
+	unixBound bool
+}
+
 // Server serves the Fabrial control plane over Unix socket and/or TCP.
 type Server struct {
-	cfg        Config
-	authToken  string
-	tokenErr   error
-	mux        *http.ServeMux
-	httpSrv    *http.Server
-	listeners  []net.Listener
-	mu         sync.Mutex
-	sseClients map[chan string]struct{}
-	sseMu      sync.RWMutex
+	cfg         Config
+	authToken   string
+	tokenErr    error
+	mux         *http.ServeMux
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	run         *serverRun
+	sseClients  map[chan string]struct{}
+	sseMu       sync.RWMutex
+	errCh       chan error
 }
 
 // NewServer initializes a new Fabrial control plane server with a 0600 bearer token.
@@ -110,6 +124,7 @@ func NewServer(cfg Config) *Server {
 		tokenErr:   tokErr,
 		mux:        http.NewServeMux(),
 		sseClients: make(map[chan string]struct{}),
+		errCh:      make(chan error, 4),
 	}
 
 	s.setupRoutes()
@@ -417,15 +432,36 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	ctx := r.Context()
+	done, _ := ctx.Value(serverDoneCtxKey{}).(<-chan struct{})
+	if done == nil {
+		done = s.currentDone()
+	}
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-done:
 			return
 		case msg := <-msgChan:
 			_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", msg)
 			flusher.Flush()
 		}
 	}
+}
+
+func (s *Server) currentDone() <-chan struct{} {
+	s.mu.Lock()
+	run := s.run
+	s.mu.Unlock()
+	if run == nil {
+		return nil
+	}
+	return run.done
+}
+
+// Errors returns a buffered channel receiving unexpected Serve errors.
+func (s *Server) Errors() <-chan error {
+	return s.errCh
 }
 
 // BroadcastEvent pushes a telemetry payload to all active SSE subscribers.
@@ -443,20 +479,34 @@ func (s *Server) BroadcastEvent(payload string) {
 
 // Start begins serving on configured endpoints with strict HTTP timeouts and 0600 socket/token hygiene.
 func (s *Server) Start(_ context.Context) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.run != nil {
+		s.mu.Unlock()
+		return errors.New("server already started")
+	}
+	s.mu.Unlock()
 
 	if s.tokenErr != nil {
 		return fmt.Errorf("control plane bearer token initialization failed: %w", s.tokenErr)
 	}
 
-	s.httpSrv = &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    64 << 10,
+	var (
+		listeners []net.Listener
+		sockInfo  os.FileInfo
+		unixBound bool
+	)
+	rollback := func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		if unixBound && s.cfg.SocketPath != "" {
+			if fi, err := os.Lstat(s.cfg.SocketPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode()&os.ModeSocket != 0 && os.SameFile(fi, sockInfo) {
+				_ = os.Remove(s.cfg.SocketPath)
+			}
+		}
 	}
 
 	// 1. Setup Unix socket listener
@@ -468,6 +518,9 @@ func (s *Server) Start(_ context.Context) error {
 			if fi.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("refusing symlinked server socket path %s", s.cfg.SocketPath)
 			}
+			if fi.Mode()&os.ModeSocket == 0 {
+				return fmt.Errorf("refusing non-socket path %s", s.cfg.SocketPath)
+			}
 			if rmErr := os.Remove(s.cfg.SocketPath); rmErr != nil && !os.IsNotExist(rmErr) {
 				return fmt.Errorf("failed to unlink pre-existing socket %s: %w", s.cfg.SocketPath, rmErr)
 			}
@@ -477,44 +530,117 @@ func (s *Server) Start(_ context.Context) error {
 		if err != nil {
 			return fmt.Errorf("failed to bind unix socket %s: %w", s.cfg.SocketPath, err)
 		}
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
 		if chmodErr := os.Chmod(s.cfg.SocketPath, 0600); chmodErr != nil {
 			_ = ln.Close()
+			if fi, lErr := os.Lstat(s.cfg.SocketPath); lErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode()&os.ModeSocket != 0 {
+				_ = os.Remove(s.cfg.SocketPath)
+			}
 			return fmt.Errorf("failed to set 0600 permissions on unix socket %s: %w", s.cfg.SocketPath, chmodErr)
 		}
-		s.listeners = append(s.listeners, ln)
+		fi, statErr := os.Lstat(s.cfg.SocketPath)
+		if statErr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("failed to stat unix socket %s: %w", s.cfg.SocketPath, statErr)
+		}
+		sockInfo = fi
+		unixBound = true
+		listeners = append(listeners, ln)
 	}
 
 	// 2. Setup TCP listener if requested
 	if s.cfg.TCPAddr != "" {
 		ln, err := net.Listen("tcp", s.cfg.TCPAddr)
 		if err != nil {
+			rollback()
 			return fmt.Errorf("failed to bind TCP addr %s: %w", s.cfg.TCPAddr, err)
 		}
-		s.listeners = append(s.listeners, ln)
+		listeners = append(listeners, ln)
 	}
 
-	for _, ln := range s.listeners {
+	// Drain stale errors from any previous run.
+	for {
+		select {
+		case <-s.errCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+
+	run := &serverRun{
+		done:      make(chan struct{}),
+		sockPath:  s.cfg.SocketPath,
+		sockInfo:  sockInfo,
+		unixBound: unixBound,
+	}
+	run.srv = &http.Server{
+		Handler: s.Handler(),
+		BaseContext: func(net.Listener) context.Context {
+			return context.WithValue(context.Background(), serverDoneCtxKey{}, (<-chan struct{})(run.done))
+		},
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	run.srv.RegisterOnShutdown(func() {
+		run.doneOnce.Do(func() { close(run.done) })
+	})
+
+	s.mu.Lock()
+	s.run = run
+	s.mu.Unlock()
+
+	for _, ln := range listeners {
+		run.wg.Add(1)
 		go func(l net.Listener) {
-			_ = s.httpSrv.Serve(l)
+			defer run.wg.Done()
+			if err := run.srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				select {
+				case s.errCh <- err:
+				default:
+				}
+			}
 		}(ln)
 	}
 
 	return nil
 }
 
-// Stop gracefully shuts down the server and removes socket files.
+// Stop gracefully shuts down the server and removes only its owned socket file without holding s.mu across blocking I/O.
 func (s *Server) Stop(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 
-	var err error
-	if s.httpSrv != nil {
-		err = s.httpSrv.Shutdown(ctx)
+	s.mu.Lock()
+	run := s.run
+	s.run = nil
+	s.mu.Unlock()
+
+	if run == nil {
+		return nil
 	}
 
-	if s.cfg.SocketPath != "" {
-		if fi, statErr := os.Lstat(s.cfg.SocketPath); statErr == nil && fi.Mode()&os.ModeSymlink == 0 {
-			if rmErr := os.Remove(s.cfg.SocketPath); rmErr != nil && !os.IsNotExist(rmErr) {
+	run.doneOnce.Do(func() { close(run.done) })
+
+	err := run.srv.Shutdown(ctx)
+	if err != nil {
+		if closeErr := run.srv.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	run.wg.Wait()
+
+	if run.unixBound && run.sockPath != "" && run.sockInfo != nil {
+		if fi, statErr := os.Lstat(run.sockPath); statErr == nil &&
+			fi.Mode()&os.ModeSymlink == 0 &&
+			fi.Mode()&os.ModeSocket != 0 &&
+			os.SameFile(fi, run.sockInfo) {
+			if rmErr := os.Remove(run.sockPath); rmErr != nil && !os.IsNotExist(rmErr) {
 				// Cleaned or non-fatal
 			}
 		}
