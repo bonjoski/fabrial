@@ -28,7 +28,8 @@
       "required_tiers": {
         "type": "object",
         "additionalProperties": {
-          "type": "string"
+          "type": "string",
+          "enum": ["aegisbox", "airlock"]
         },
         "default": {
           "npm install": "aegisbox",
