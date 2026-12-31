@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/fabrial/pkg/pillars"
+	"github.com/bonjoski/fabrial/pkg/procident"
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
 
@@ -129,5 +132,93 @@ func TestRunCommand_ExecutesViaKitProc(t *testing.T) {
 	}
 	if err := eng.RunCommand(filepath.Join(t.TempDir(), "nonexistent-bin"), nil); err == nil {
 		t.Fatal("expected error on missing binary")
+	}
+}
+
+func TestStartProcess_DetachedAndCancelHelper(t *testing.T) {
+	if err := cancelProcess(nil); err != nil {
+		t.Fatalf("cancelProcess(nil) returned unexpected error: %v", err)
+	}
+	if err := cancelProcess(&exec.Cmd{}); err != nil {
+		t.Fatalf("cancelProcess(empty) returned unexpected error: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		eng := osExecEngine{}
+		logFile := filepath.Join(t.TempDir(), "daemon.log")
+		pid, _, err := eng.StartProcess("/bin/sleep", []string{"30"}, logFile)
+		if err != nil {
+			t.Fatalf("StartProcess failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = signalDaemonGroup(pid, true)
+		})
+		if pid <= 0 {
+			t.Fatalf("expected positive pid, got %d", pid)
+		}
+		// Give OS scheduler a brief moment and confirm detached child outlives StartProcess return.
+		time.Sleep(50 * time.Millisecond)
+		if !isProcessAlive(pid) {
+			t.Fatalf("expected detached process %d to remain alive after StartProcess returned", pid)
+		}
+		if err := signalDaemonGroup(pid, true); err != nil {
+			t.Fatalf("cleanup signalDaemonGroup failed: %v", err)
+		}
+	}
+}
+
+func TestCancelProcess_ExitedAndProtectedPID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	for _, protected := range []int{1, os.Getpid()} {
+		cmd := &exec.Cmd{Process: &os.Process{Pid: protected}}
+		if err := cancelProcess(cmd); err == nil {
+			t.Fatalf("expected error refusing protected pid %d", protected)
+		}
+	}
+
+	exited := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := exited.Run(); err != nil {
+		t.Fatalf("run exited helper: %v", err)
+	}
+	if err := cancelProcess(exited); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("expected os.ErrProcessDone for already-exited process, got %v", err)
+	}
+}
+
+func TestCancelProcess_TerminatesLiveGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	cmd := exec.Command("/bin/sh", "-c", "exec sleep 10")
+	procident.ConfigureChildProcGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start group helper: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = signalDaemonGroup(cmd.Process.Pid, true)
+		}
+	})
+
+	start := time.Now()
+	if err := cancelProcess(cmd); err != nil {
+		t.Fatalf("cancelProcess failed: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	select {
+	case waitErr := <-waitCh:
+		if waitErr == nil {
+			t.Fatal("expected cancelled process group to exit with non-nil error")
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("expected process group reap in < 2s, took %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cancelled process group to terminate")
 	}
 }

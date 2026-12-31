@@ -3,8 +3,10 @@
 package supervisor
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"syscall"
 )
 
@@ -33,4 +35,19 @@ func signalDaemonGroup(pid int, force bool) error {
 		_ = syscall.Kill(-pid, sig)
 	}
 	return syscall.Kill(pid, sig)
+}
+
+func cancelProcess(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	pid := cmd.Process.Pid
+	if pid <= 1 || pid == os.Getpid() {
+		return fmt.Errorf("refusing to signal protected pid %d", pid)
+	}
+	err := signalDaemonGroup(pid, false)
+	if errors.Is(err, syscall.ESRCH) {
+		return os.ErrProcessDone
+	}
+	return err
 }

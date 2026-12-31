@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"syscall"
 )
 
@@ -37,4 +38,11 @@ func killVerifiedProcessGroup(pid int) error {
 		return kErr
 	}
 	return nil
+}
+
+func cancelActionCmd(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Signal(syscall.SIGTERM)
 }

@@ -3,10 +3,11 @@
 package main
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 
 	"github.com/bonjoski/fabrial/pkg/ux"
@@ -29,17 +30,20 @@ func handleTop(args []string) {
 		_ = ffe.Render(os.Stderr, false, false)
 		os.Exit(ffe.ExitCode)
 	}
-	cmd := exec.Command(binPath, args...)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	// On Windows, Ctrl-C is delivered to the console group; let fabrial-top.exe
+	// handle CTRL_C and restore console modes gracefully without WaitDelay hard-kill.
+	cmd := configureInteractiveTopCmd(ctx, binPath, args)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if runErr := cmd.Run(); runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			os.Exit(exitErr.ExitCode())
+		code, printErr := handleTopExit(runErr, cmd.ProcessState)
+		if printErr {
+			_, _ = fmt.Fprintf(os.Stderr, "fabrial top: exec %s failed: %v\n", binPath, runErr)
 		}
-		_, _ = fmt.Fprintf(os.Stderr, "fabrial top: exec %s failed: %v\n", binPath, runErr)
-		os.Exit(1)
+		os.Exit(code)
 	}
 }
 

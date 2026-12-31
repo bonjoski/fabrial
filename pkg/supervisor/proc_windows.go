@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"os"
+	"os/exec"
 )
 
 func verifyPIDFileOwnership(_ os.FileInfo) error {
@@ -27,4 +28,11 @@ func signalDaemonGroup(pid int, _ bool) error {
 		return err
 	}
 	return proc.Kill()
+}
+
+func cancelProcess(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
 }

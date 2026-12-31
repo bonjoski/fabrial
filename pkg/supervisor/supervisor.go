@@ -14,13 +14,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bonjoski/kit/fsconfine"
-	"github.com/bonjoski/kit/proc"
 	"github.com/bonjoski/fabrial/pkg/doctor"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/procident"
 	"github.com/bonjoski/fabrial/pkg/router"
 	"github.com/bonjoski/fabrial/pkg/ux"
+	"github.com/bonjoski/kit/fsconfine"
+	"github.com/bonjoski/kit/proc"
 )
 
 // ServiceState represents the operational condition of a daemon.
@@ -67,7 +67,13 @@ type Engine interface {
 type osExecEngine struct{}
 
 func (osExecEngine) StartProcess(bin string, args []string, logFile string) (int, int64, error) {
-	cmd := exec.Command(bin, args...)
+	// Detached resident daemon (Setpgid: true) must outlive the launcher CLI;
+	// use context.Background() so returning does not cancel the child, while
+	// still wiring Cancel and WaitDelay for consistent process teardown semantics.
+	//nolint:gosec // G204: bin is resolved via trusted pillar/router lookup.
+	cmd := exec.CommandContext(context.Background(), bin, args...)
+	cmd.Cancel = func() error { return cancelProcess(cmd) }
+	cmd.WaitDelay = 3 * time.Second
 	var logRoot *os.Root
 	var logF *os.File
 	if logFile != "" {

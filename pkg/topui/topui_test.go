@@ -224,3 +224,62 @@ func TestModelNavigationAndGracefulDegradation(t *testing.T) {
 		t.Fatalf("expected '?' to toggle --why drawer")
 	}
 }
+
+func TestBuildActionCmds_CancelAndWaitDelay(t *testing.T) {
+	runner := NewLocalActionRunner("", "")
+	runner.lookPath = func(file string) (string, error) {
+		return "/usr/bin/" + file, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	replayCmd, err := runner.BuildReplayCmdContext(ctx, "trace_123")
+	if err != nil {
+		t.Fatalf("BuildReplayCmdContext failed: %v", err)
+	}
+	if replayCmd.Cancel == nil || replayCmd.WaitDelay != 3*time.Second {
+		t.Fatalf("replayCmd missing Cancel or WaitDelay=3s: cancel=%v waitDelay=%v", replayCmd.Cancel != nil, replayCmd.WaitDelay)
+	}
+
+	rewindCmd, err := runner.BuildRewindCmdContext(ctx, "", "snap_123", true)
+	if err != nil {
+		t.Fatalf("BuildRewindCmdContext failed: %v", err)
+	}
+	if rewindCmd.Cancel == nil || rewindCmd.WaitDelay != 3*time.Second {
+		t.Fatalf("rewindCmd missing Cancel or WaitDelay=3s: cancel=%v waitDelay=%v", rewindCmd.Cancel != nil, rewindCmd.WaitDelay)
+	}
+
+	fixCmd, err := runner.BuildDoctorFixCmdContext(ctx, "airlock")
+	if err != nil {
+		t.Fatalf("BuildDoctorFixCmdContext failed: %v", err)
+	}
+	if fixCmd.Cancel == nil || fixCmd.WaitDelay != 3*time.Second {
+		t.Fatalf("fixCmd missing Cancel or WaitDelay=3s: cancel=%v waitDelay=%v", fixCmd.Cancel != nil, fixCmd.WaitDelay)
+	}
+
+	if err := cancelActionCmd(nil); err != nil {
+		t.Fatalf("cancelActionCmd(nil) unexpected error: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		cctx, ccancel := context.WithCancel(context.Background())
+		sleepCmd := buildInteractiveCmd(cctx, "/bin/sleep", "30")
+		if err := sleepCmd.Start(); err != nil {
+			t.Fatalf("start sleepCmd: %v", err)
+		}
+		ccancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- sleepCmd.Wait()
+		}()
+		select {
+		case waitErr := <-done:
+			if waitErr == nil {
+				t.Fatal("expected cancelled sleepCmd to return non-nil error")
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("cancelled sleepCmd did not terminate within WaitDelay")
+		}
+	}
+}

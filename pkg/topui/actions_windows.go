@@ -5,6 +5,7 @@ package topui
 import (
 	"fmt"
 	"os"
+	"os/exec"
 )
 
 // killVerifiedProcessGroup terminates the verified process on Windows.
@@ -17,4 +18,11 @@ func killVerifiedProcessGroup(pid int) error {
 		return err
 	}
 	return proc.Kill()
+}
+
+func cancelActionCmd(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
 }

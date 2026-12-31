@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bonjoski/fabrial/pkg/procident"
 	"github.com/bonjoski/fabrial/pkg/session"
@@ -121,8 +122,21 @@ func (r *LocalActionRunner) StopSession(ctx context.Context, sessionID string, p
 	return nil
 }
 
+func buildInteractiveCmd(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	//nolint:gosec // G204: bin is resolved via LookPath/executable sibling and args are allowlist/regex validated.
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Cancel = func() error { return cancelActionCmd(cmd) }
+	cmd.WaitDelay = 3 * time.Second
+	return cmd
+}
+
 // BuildReplayCmd prepares a validated replay command preferring tinmind with flightdeck fallback.
 func (r *LocalActionRunner) BuildReplayCmd(traceID string) (*exec.Cmd, error) {
+	return r.BuildReplayCmdContext(context.Background(), traceID)
+}
+
+// BuildReplayCmdContext prepares a validated replay command bound to ctx.
+func (r *LocalActionRunner) BuildReplayCmdContext(ctx context.Context, traceID string) (*exec.Cmd, error) {
 	if !safeTraceIDRe.MatchString(traceID) || strings.Contains(traceID, "..") {
 		return nil, fmt.Errorf("%w: unsafe trace ID %q", ErrInvalidActionTarget, CleanText(traceID))
 	}
@@ -137,7 +151,7 @@ func (r *LocalActionRunner) BuildReplayCmd(traceID string) (*exec.Cmd, error) {
 			return nil, fmt.Errorf("%w: neither tinmind nor flightdeck found on PATH", ErrToolNotFound)
 		}
 	}
-	return exec.Command(bin, "replay", "--safe-ansi", traceID), nil
+	return buildInteractiveCmd(ctx, bin, "replay", "--safe-ansi", traceID), nil
 }
 
 // LaunchReplay hands TTY execution to tinmind/flightdeck replay for traceID.
@@ -151,6 +165,11 @@ func (r *LocalActionRunner) LaunchReplay(traceID string) error {
 
 // BuildRewindCmd prepares a validated `oathgate diff` or `oathgate rewind` command.
 func (r *LocalActionRunner) BuildRewindCmd(worktree, snapID string, diffOnly bool) (*exec.Cmd, error) {
+	return r.BuildRewindCmdContext(context.Background(), worktree, snapID, diffOnly)
+}
+
+// BuildRewindCmdContext prepares a validated `oathgate diff` or `oathgate rewind` command bound to ctx.
+func (r *LocalActionRunner) BuildRewindCmdContext(ctx context.Context, worktree, snapID string, diffOnly bool) (*exec.Cmd, error) {
 	if !safeSnapIDRe.MatchString(snapID) || strings.Contains(snapID, "..") {
 		return nil, fmt.Errorf("%w: unsafe checkpoint ID %q", ErrInvalidActionTarget, CleanText(snapID))
 	}
@@ -166,7 +185,7 @@ func (r *LocalActionRunner) BuildRewindCmd(worktree, snapID string, diffOnly boo
 	if diffOnly {
 		sub = "diff"
 	}
-	cmd := exec.Command(bin, sub, snapID)
+	cmd := buildInteractiveCmd(ctx, bin, sub, snapID)
 	if worktree != "" {
 		if VerifyDirOwned(worktree) == nil {
 			cmd.Dir = worktree
@@ -188,6 +207,11 @@ func (r *LocalActionRunner) TriggerRewind(worktree, snapID string) error {
 
 // BuildDoctorFixCmd prepares a validated `fabrial doctor --fix` (or `fabrial fix <pillar>`) command.
 func (r *LocalActionRunner) BuildDoctorFixCmd(pillar string) (*exec.Cmd, error) {
+	return r.BuildDoctorFixCmdContext(context.Background(), pillar)
+}
+
+// BuildDoctorFixCmdContext prepares a validated `fabrial doctor --fix` (or `fabrial fix <pillar>`) command bound to ctx.
+func (r *LocalActionRunner) BuildDoctorFixCmdContext(ctx context.Context, pillar string) (*exec.Cmd, error) {
 	p := strings.ToLower(strings.TrimSpace(pillar))
 	if !allowedPillars[p] {
 		return nil, fmt.Errorf("%w: unknown pillar %q", ErrInvalidActionTarget, CleanText(pillar))
@@ -197,9 +221,9 @@ func (r *LocalActionRunner) BuildDoctorFixCmd(pillar string) (*exec.Cmd, error) 
 		return nil, err
 	}
 	if p == "" {
-		return exec.Command(bin, "doctor", "--fix"), nil
+		return buildInteractiveCmd(ctx, bin, "doctor", "--fix"), nil
 	}
-	return exec.Command(bin, "fix", p), nil
+	return buildInteractiveCmd(ctx, bin, "fix", p), nil
 }
 
 func (r *LocalActionRunner) resolveFabrialBinary() (string, error) {
