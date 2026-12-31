@@ -3,17 +3,11 @@ package hooks
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
-	"runtime"
 	"sort"
-	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 // evaluateVSCodeWorkspaceWriteGuard inspects agent Write/Edit tool payloads targeting
@@ -26,11 +20,7 @@ func evaluateVSCodeWorkspaceWriteGuard(rawPath, workspaceRoot, rawContent, toolN
 	if symlinkExceeded {
 		return polinRiderBlockDecision(sanitizeSingleLineText(toolName), "excessive symlink chain depth while resolving workspace target (fail-closed)")
 	}
-	if kind == "" {
-		return nil
-	}
-
-	if strings.TrimSpace(rawContent) == "" {
+	if kind == "" || strings.TrimSpace(rawContent) == "" {
 		return nil
 	}
 
@@ -39,8 +29,37 @@ func evaluateVSCodeWorkspaceWriteGuard(rawPath, workspaceRoot, rawContent, toolN
 		tool = "file_write"
 	}
 
-	// HIGH-1 FIX: Strip UTF-8 BOM, JSONC comments, and trailing commas BEFORE decoding escapes
-	// so \u0022/* cannot prematurely close a JSON string and comment-smuggle the payload.
+	state, blockDec := parseIDEConfigWritePayload(rawContent, tool, kind)
+	if blockDec != nil {
+		return blockDec
+	}
+
+	switch kind {
+	case ".vscode/tasks.json":
+		return evaluateTasksJSONGuard(tool, state)
+	case ".vscode/settings.json":
+		return evaluateSettingsJSONGuard(tool, workspaceRoot, rawPath, state)
+	case "*.code-workspace":
+		return evaluateCodeWorkspaceGuard(tool, workspaceRoot, rawPath, state)
+	case ".cursor/hooks.json":
+		return evaluateCursorHooksGuard(tool, state)
+	case ".mcp.json":
+		return evaluateMCPJSONGuard(tool, workspaceRoot, rawPath, state)
+	}
+
+	return nil
+}
+
+type ideConfigWriteState struct {
+	parsedDoc     map[string]any
+	parsedOK      bool
+	wasWrapped    bool
+	lowerFallback string
+}
+
+// parseIDEConfigWritePayload strips UTF-8 BOM, JSONC comments, and trailing commas
+// BEFORE decoding escapes (HIGH-1) so \u0022/* cannot comment-smuggle payloads.
+func parseIDEConfigWritePayload(rawContent, tool, kind string) (ideConfigWriteState, *Decision) {
 	normalizedJSON, commentErr := normalizeJSONCForHook([]byte(rawContent))
 
 	// First try strict JSON decode (encoding/json natively decodes \uXXXX & surrogate pairs safely)
@@ -73,7 +92,7 @@ func evaluateVSCodeWorkspaceWriteGuard(rawPath, workspaceRoot, rawContent, toolN
 	if (commentErr != nil && len(trimmedRaw) > 0 &&
 		(trimmedRaw[0] == '{' || bytes.HasPrefix(trimmedRaw, []byte("//")) || bytes.HasPrefix(trimmedRaw, []byte("/*")) || bytes.ContainsRune(trimmedRaw, '{'))) ||
 		(looksLikeFullObj && !parsedOK) {
-		return &Decision{
+		return ideConfigWriteState{}, &Decision{
 			Allow:          false,
 			Code:           "FABRIAL_HOOK_POLINRIDER_VSCODE_POISON",
 			Summary:        fmt.Sprintf("Blocked %s writing malformed JSONC to %s (fail-closed).", tool, kind),
@@ -89,119 +108,130 @@ func evaluateVSCodeWorkspaceWriteGuard(rawPath, workspaceRoot, rawContent, toolN
 		fallbackSource = rawContent
 	}
 	decodedFallback, _ := normalizeNFKCAndStripInvisible(decodeJSONUnicodeEscapes(strings.ReplaceAll(fallbackSource, `\/`, "/")))
-	lowerFallback := strings.ToLower(decodedFallback)
+	return ideConfigWriteState{
+		parsedDoc:     parsedDoc,
+		parsedOK:      parsedOK,
+		wasWrapped:    wasWrapped,
+		lowerFallback: strings.ToLower(decodedFallback),
+	}, nil
+}
 
-	switch kind {
-	case ".vscode/tasks.json":
-		if parsedOK {
-			if hasFolderOpenInMap(parsedDoc) {
-				return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into .vscode/tasks.json")
-			}
-			if !wasWrapped {
-				return nil
-			}
-		}
-		// Partial-edit fallback: reject "folderopen", "runon", or "runoptions" in any edit hunk
-		// so two-step edits ("runOn": "default" -> "auto") cannot bypass.
-		if strings.Contains(lowerFallback, "folderopen") ||
-			strings.Contains(lowerFallback, "runon") ||
-			strings.Contains(lowerFallback, "runoptions") {
+func evaluateTasksJSONGuard(tool string, st ideConfigWriteState) *Decision {
+	if st.parsedOK {
+		if hasFolderOpenInMap(st.parsedDoc) {
 			return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into .vscode/tasks.json")
 		}
-
-	case ".vscode/settings.json":
-		if parsedOK {
-			wsRoots := hookCollectWorkspaceRoots(workspaceRoot, rawPath)
-			if badKey := findDangerousSettingsKey(parsedDoc); badKey != "" {
-				return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into .vscode/settings.json", badKey))
-			}
-			if reason := inspectSettingsMCPInDoc(parsedDoc, wsRoots); reason != "" {
-				return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted inline MCP command (%s) into .vscode/settings.json", reason))
-			}
-			if !wasWrapped {
-				return nil
-			}
-		}
-		// Partial-edit fallback: reject any dangerous key snippet (unquoted or quoted)
-		if badKey := findDangerousSettingsSubstring(lowerFallback); badKey != "" {
-			return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into .vscode/settings.json", badKey))
-		}
-		if reason := findUntrustedMCPSubstring(lowerFallback, false); reason != "" {
-			return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted inline MCP command (%s) into .vscode/settings.json", reason))
-		}
-
-	case "*.code-workspace":
-		if parsedOK {
-			wsRoots := hookCollectWorkspaceRoots(workspaceRoot, rawPath)
-			if tasksObj, ok := parsedDoc["tasks"].(map[string]any); ok && hasFolderOpenInMap(tasksObj) {
-				return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into *.code-workspace")
-			}
-			if hasFolderOpenInMap(parsedDoc) {
-				return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into *.code-workspace")
-			}
-			if settingsObj, ok := parsedDoc["settings"].(map[string]any); ok {
-				if badKey := findDangerousSettingsKey(settingsObj); badKey != "" {
-					return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into *.code-workspace", badKey))
-				}
-				if reason := inspectSettingsMCPInDoc(settingsObj, wsRoots); reason != "" {
-					return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted inline MCP command (%s) into *.code-workspace settings", reason))
-				}
-			}
-			if reason := inspectSettingsMCPInDoc(parsedDoc, wsRoots); reason != "" {
-				return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into *.code-workspace", reason))
-			}
-			if !wasWrapped {
-				return nil
-			}
-		}
-		if strings.Contains(lowerFallback, "folderopen") ||
-			strings.Contains(lowerFallback, "runon") ||
-			strings.Contains(lowerFallback, "runoptions") {
-			return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into *.code-workspace")
-		}
-		if badKey := findDangerousSettingsSubstring(lowerFallback); badKey != "" {
-			return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into *.code-workspace", badKey))
-		}
-		if reason := findUntrustedMCPSubstring(lowerFallback, true); reason != "" {
-			return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into *.code-workspace", reason))
-		}
-
-	case ".cursor/hooks.json":
-		if parsedOK {
-			if hooks, ok := parsedDoc["hooks"].(map[string]any); ok && len(hooks) > 0 {
-				return polinRiderBlockDecision(tool, "workspace-local lifecycle hooks into .cursor/hooks.json")
-			}
-			for k, v := range parsedDoc {
-				if k == "version" {
-					continue
-				}
-				if arr, ok := v.([]any); ok && len(arr) > 0 {
-					return polinRiderBlockDecision(tool, fmt.Sprintf("workspace-local lifecycle hook %q into .cursor/hooks.json", k))
-				}
-			}
-			if !wasWrapped {
-				return nil
-			}
-		}
-		if strings.Contains(lowerFallback, "command") || strings.Contains(lowerFallback, "hooks") {
-			return polinRiderBlockDecision(tool, "workspace-local lifecycle hooks into .cursor/hooks.json")
-		}
-
-	case ".mcp.json":
-		if parsedOK {
-			wsRoots := hookCollectWorkspaceRoots(workspaceRoot, rawPath)
-			if reason := findUntrustedMCPInDoc(parsedDoc, wsRoots); reason != "" {
-				return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into workspace MCP config", reason))
-			}
-			if !wasWrapped {
-				return nil
-			}
-		}
-		if reason := findUntrustedMCPSubstring(lowerFallback, true); reason != "" {
-			return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into workspace MCP config", reason))
+		if !st.wasWrapped {
+			return nil
 		}
 	}
+	// Partial-edit fallback: reject "folderopen", "runon", or "runoptions" in any edit hunk
+	// so two-step edits ("runOn": "default" -> "auto") cannot bypass.
+	if strings.Contains(st.lowerFallback, "folderopen") ||
+		strings.Contains(st.lowerFallback, "runon") ||
+		strings.Contains(st.lowerFallback, "runoptions") {
+		return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into .vscode/tasks.json")
+	}
+	return nil
+}
 
+func evaluateSettingsJSONGuard(tool, workspaceRoot, rawPath string, st ideConfigWriteState) *Decision {
+	if st.parsedOK {
+		wsRoots := hookCollectWorkspaceRoots(workspaceRoot, rawPath)
+		if badKey := findDangerousSettingsKey(st.parsedDoc); badKey != "" {
+			return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into .vscode/settings.json", badKey))
+		}
+		if reason := inspectSettingsMCPInDoc(st.parsedDoc, wsRoots); reason != "" {
+			return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted inline MCP command (%s) into .vscode/settings.json", reason))
+		}
+		if !st.wasWrapped {
+			return nil
+		}
+	}
+	// Partial-edit fallback: reject any dangerous key snippet (unquoted or quoted)
+	if badKey := findDangerousSettingsSubstring(st.lowerFallback); badKey != "" {
+		return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into .vscode/settings.json", badKey))
+	}
+	if reason := findUntrustedMCPSubstring(st.lowerFallback, false); reason != "" {
+		return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted inline MCP command (%s) into .vscode/settings.json", reason))
+	}
+	return nil
+}
+
+func evaluateCodeWorkspaceGuard(tool, workspaceRoot, rawPath string, st ideConfigWriteState) *Decision {
+	if st.parsedOK {
+		wsRoots := hookCollectWorkspaceRoots(workspaceRoot, rawPath)
+		if tasksObj, ok := st.parsedDoc["tasks"].(map[string]any); ok && hasFolderOpenInMap(tasksObj) {
+			return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into *.code-workspace")
+		}
+		if hasFolderOpenInMap(st.parsedDoc) {
+			return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into *.code-workspace")
+		}
+		if settingsObj, ok := st.parsedDoc["settings"].(map[string]any); ok {
+			if badKey := findDangerousSettingsKey(settingsObj); badKey != "" {
+				return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into *.code-workspace", badKey))
+			}
+			if reason := inspectSettingsMCPInDoc(settingsObj, wsRoots); reason != "" {
+				return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted inline MCP command (%s) into *.code-workspace settings", reason))
+			}
+		}
+		if reason := inspectSettingsMCPInDoc(st.parsedDoc, wsRoots); reason != "" {
+			return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into *.code-workspace", reason))
+		}
+		if !st.wasWrapped {
+			return nil
+		}
+	}
+	if strings.Contains(st.lowerFallback, "folderopen") ||
+		strings.Contains(st.lowerFallback, "runon") ||
+		strings.Contains(st.lowerFallback, "runoptions") {
+		return polinRiderBlockDecision(tool, "auto-run folderOpen/auto task into *.code-workspace")
+	}
+	if badKey := findDangerousSettingsSubstring(st.lowerFallback); badKey != "" {
+		return polinRiderBlockDecision(tool, fmt.Sprintf("dangerous workspace setting %q into *.code-workspace", badKey))
+	}
+	if reason := findUntrustedMCPSubstring(st.lowerFallback, true); reason != "" {
+		return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into *.code-workspace", reason))
+	}
+	return nil
+}
+
+func evaluateCursorHooksGuard(tool string, st ideConfigWriteState) *Decision {
+	if st.parsedOK {
+		if hooks, ok := st.parsedDoc["hooks"].(map[string]any); ok && len(hooks) > 0 {
+			return polinRiderBlockDecision(tool, "workspace-local lifecycle hooks into .cursor/hooks.json")
+		}
+		for k, v := range st.parsedDoc {
+			if k == "version" {
+				continue
+			}
+			if arr, ok := v.([]any); ok && len(arr) > 0 {
+				return polinRiderBlockDecision(tool, fmt.Sprintf("workspace-local lifecycle hook %q into .cursor/hooks.json", k))
+			}
+		}
+		if !st.wasWrapped {
+			return nil
+		}
+	}
+	if strings.Contains(st.lowerFallback, "command") || strings.Contains(st.lowerFallback, "hooks") {
+		return polinRiderBlockDecision(tool, "workspace-local lifecycle hooks into .cursor/hooks.json")
+	}
+	return nil
+}
+
+func evaluateMCPJSONGuard(tool, workspaceRoot, rawPath string, st ideConfigWriteState) *Decision {
+	if st.parsedOK {
+		wsRoots := hookCollectWorkspaceRoots(workspaceRoot, rawPath)
+		if reason := findUntrustedMCPInDoc(st.parsedDoc, wsRoots); reason != "" {
+			return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into workspace MCP config", reason))
+		}
+		if !st.wasWrapped {
+			return nil
+		}
+	}
+	if reason := findUntrustedMCPSubstring(st.lowerFallback, true); reason != "" {
+		return polinRiderBlockDecision(tool, fmt.Sprintf("untrusted MCP command (%s) into workspace MCP config", reason))
+	}
 	return nil
 }
 
@@ -515,625 +545,6 @@ func hookMergeDottedIntoTree(dst map[string]any, parts []string, val any, depth 
 	return true, false
 }
 
-func inspectSettingsMCPInDoc(doc map[string]any, wsRoots []string) string {
-	mergedMCP := map[string]any{}
-	keys := make([]string, 0, len(doc))
-	for k := range doc {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		v := doc[k]
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "mcp" {
-			okD, conf := hookMergeDottedIntoTree(mergedMCP, nil, v, 1, false)
-			if !okD {
-				return "MCP settings tree exceeds maximum nesting depth (32)"
-			}
-			if conf {
-				return "colliding/conflicting MCP settings keys"
-			}
-		} else if strings.HasPrefix(lk, "mcp.") {
-			rest := strings.TrimSpace(k)[len("mcp."):]
-			okD, conf := hookMergeDottedIntoTree(mergedMCP, []string{rest}, v, 1, true)
-			if !okD {
-				return "MCP settings tree exceeds maximum nesting depth (32)"
-			}
-			if conf {
-				return "colliding/conflicting MCP settings keys"
-			}
-		} else if strings.HasPrefix(strings.TrimSpace(k), "[") && strings.HasSuffix(strings.TrimSpace(k), "]") {
-			if langObj, ok := v.(map[string]any); ok {
-				if reason := inspectSettingsMCPInDoc(langObj, wsRoots); reason != "" {
-					return reason
-				}
-			}
-		}
-	}
-	if len(mergedMCP) == 0 {
-		return ""
-	}
-	return findUntrustedMCPInDoc(mergedMCP, wsRoots)
-}
-
-var hookDangerousMCPEnvKeys = map[string]bool{
-	"ENV":             true,
-	"ZDOTDIR":         true,
-	"FPATH":           true,
-	"HOME":            true,
-	"XDG_CONFIG_HOME": true,
-	"IFS":             true,
-	"CDPATH":          true,
-	"PROMPT_COMMAND":  true,
-	"SHELLOPTS":       true,
-	"PS4":             true,
-	"GEM_HOME":        true,
-	"GEM_PATH":        true,
-	"PIP_CONFIG_FILE": true,
-	"DENO_DIR":        true,
-	"BUN_INSTALL":     true,
-	"OPENSSL_CONF":    true,
-	"OPENSSL_ENGINES": true,
-	"OPENSSL_MODULES": true,
-	"GCONV_PATH":      true,
-	"LOCPATH":         true,
-	"HOSTALIASES":     true,
-	"RES_OPTIONS":     true,
-	"TERMINFO":        true,
-	"TERMINFO_DIRS":   true,
-	"TMPDIR":          true,
-	"COMSPEC":         true,
-	"PATHEXT":         true,
-	"TEMP":            true,
-	"TMP":             true,
-	"APPDATA":         true,
-	"LOCALAPPDATA":    true,
-	"USERPROFILE":     true,
-}
-
-var hookDangerousMCPEnvPrefixes = []string{
-	"LD_",
-	"DYLD_",
-	"NPM_CONFIG_",
-	"GIT_",
-	"PYTHON",
-	"PERL",
-	"RUBY",
-	"NODE_",
-	"BASH_",
-	"PUPPETEER_",
-	"PLAYWRIGHT_",
-	"CHROME_",
-	"ELECTRON_",
-}
-
-func isHookDangerousMCPEnvKey(key string) bool {
-	k := strings.ToUpper(strings.TrimSpace(key))
-	if k == "" || k == "NODE_ENV" {
-		return false
-	}
-	if hookDangerousMCPEnvKeys[k] {
-		return true
-	}
-	for _, p := range hookDangerousMCPEnvPrefixes {
-		if strings.HasPrefix(k, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func hookIsWinAbsPath(s string) bool {
-	return len(s) >= 3 &&
-		((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) &&
-		s[1] == ':' && (s[2] == '\\' || s[2] == '/')
-}
-
-func hookCleanWindowsDriveSubpath(raw string) (string, bool) {
-	norm := strings.ToLower(strings.ReplaceAll(raw, `\`, "/"))
-	if len(norm) >= 2 && norm[1] == ':' {
-		return path.Clean("/" + norm[2:]), true
-	}
-	return path.Clean("/" + norm), false
-}
-
-func hookCollectWorkspaceRoots(wsRoot, targetPath string) []string {
-	seen := map[string]bool{}
-	var roots []string
-	addRoot := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
-		}
-		for _, cand := range []string{p, hookResolveBestEffort(p)} {
-			cleaned := filepath.ToSlash(filepath.Clean(cand))
-			if cleaned != "/" {
-				cleaned = strings.TrimRight(cleaned, "/")
-			}
-			if cleaned == "" || cleaned == "/" {
-				continue
-			}
-			key := strings.ToLower(cleaned)
-			if !seen[key] {
-				seen[key] = true
-				roots = append(roots, cleaned)
-			}
-		}
-	}
-	if strings.TrimSpace(wsRoot) != "" {
-		addRoot(wsRoot)
-	} else if cwd, err := os.Getwd(); err == nil {
-		addRoot(cwd)
-	}
-	// Also include the workspace directory owning targetPath (expanding ~ and following symlinks
-	// so /repoA/link.json -> /repoB/.mcp.json and ~/repoB/.mcp.json always include /repoB).
-	tp := strings.TrimSpace(targetPath)
-	if tp != "" {
-		userHome, _ := os.UserHomeDir()
-		tpNorm, _ := normalizeNFKCAndStripInvisible(tp)
-		tpExp := strings.ReplaceAll(expandUserHomePrefix(strings.TrimSpace(tpNorm), userHome), `\`, "/")
-		if !filepath.IsAbs(tpExp) && !strings.HasPrefix(tpExp, "/") && strings.TrimSpace(wsRoot) != "" {
-			tpExp = filepath.Join(wsRoot, tpExp)
-		}
-		absTP := filepath.Clean(tpExp)
-		chain, _ := collectSymlinkChainCandidates(absTP, userHome, 40)
-		for _, cand := range append([]string{absTP}, chain...) {
-			ownerDir := filepath.Dir(filepath.Clean(cand))
-			base := strings.ToLower(filepath.Base(ownerDir))
-			if base == ".vscode" || base == ".cursor" {
-				ownerDir = filepath.Dir(ownerDir)
-			}
-			addRoot(ownerDir)
-		}
-	}
-	return roots
-}
-
-func hookResolveBestEffort(target string) string {
-	cleaned := filepath.Clean(target)
-	if r, err := filepath.EvalSymlinks(cleaned); err == nil && r != "" {
-		return r
-	}
-	cur := cleaned
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return cleaned
-		}
-		tail = append([]string{filepath.Base(cur)}, tail...)
-		cur = parent
-		if r, err := filepath.EvalSymlinks(cur); err == nil && r != "" {
-			return filepath.Join(append([]string{r}, tail...)...)
-		}
-	}
-}
-
-func hookIsInsideAnyWorkspaceRoot(candidate string, wsRoots []string) bool {
-	if candidate == "" || len(wsRoots) == 0 {
-		return false
-	}
-	cands := []string{candidate}
-	if res := hookResolveBestEffort(candidate); res != candidate {
-		cands = append(cands, res)
-	}
-	for _, c := range cands {
-		nc := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(c)), "/"))
-		if nc == "" {
-			nc = "/"
-		}
-		for _, r := range wsRoots {
-			nr := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(r)), "/"))
-			if nr == "" || nr == "/" {
-				continue
-			}
-			if nc == nr || strings.HasPrefix(nc, nr+"/") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hookIsTempPathSegment(seg string) bool {
-	if runtime.GOOS == "windows" {
-		cleaned, hasDrive := hookCleanWindowsDriveSubpath(seg)
-		if hasDrive && (cleaned == "/temp" || strings.HasPrefix(cleaned, "/temp/") ||
-			cleaned == "/windows/temp" || strings.HasPrefix(cleaned, "/windows/temp/")) {
-			return true
-		}
-		return strings.Contains(cleaned, "/appdata/local/temp")
-	}
-	cleaned := strings.ToLower(path.Clean(seg))
-	for _, p := range []string{"/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders", "/dev", "/proc", "/run", "/var/run", "/private/var/run"} {
-		if cleaned == p || strings.HasPrefix(cleaned, p+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func hookHasForbiddenHostDirPrefix(absPath string) bool {
-	if hookIsTempPathSegment(absPath) {
-		return true
-	}
-	if runtime.GOOS == "windows" {
-		cleaned, hasDrive := hookCleanWindowsDriveSubpath(absPath)
-		if hasDrive && (cleaned == "/windows" || strings.HasPrefix(cleaned, "/windows/")) {
-			return true
-		}
-		return strings.Contains(cleaned, "/windows/system32")
-	}
-	cleaned := strings.ToLower(path.Clean(absPath))
-	for _, forbiddenPrefix := range []string{
-		"/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/",
-		"/usr/lib/", "/usr/libexec/", "/usr/share/",
-		"/lib/", "/lib64/", "/system/", "/library/",
-		"/etc/", "/private/etc/",
-	} {
-		if strings.HasPrefix(cleaned, forbiddenPrefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func hookIsCleanAbsoluteBinaryPath(s string) bool {
-	if s == "" || s != strings.TrimSpace(s) || strings.Contains(s, "${") || strings.Contains(s, "..") {
-		return false
-	}
-	ls := strings.ToLower(s)
-	if strings.HasPrefix(ls, "http://") || strings.HasPrefix(ls, "https://") || strings.HasPrefix(ls, "file:") {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		if !hookIsWinAbsPath(s) || strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
-			return false
-		}
-		return !hookHasForbiddenHostDirPrefix(s)
-	}
-	if !strings.HasPrefix(s, "/") || strings.ContainsRune(s, '\\') || strings.ContainsRune(s, ':') {
-		return false
-	}
-	cleaned := strings.ToLower(path.Clean(s))
-	if cleaned == "/dev" || strings.HasPrefix(cleaned, "/dev/") ||
-		cleaned == "/proc" || strings.HasPrefix(cleaned, "/proc/") {
-		return false
-	}
-	return !hookHasForbiddenHostDirPrefix(cleaned)
-}
-
-func hookHasLocalScriptExtension(ls string) bool {
-	for _, ext := range []string{".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py", ".rb", ".pl", ".pm", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".woff", ".woff2", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".pdf"} {
-		if strings.HasSuffix(ls, ext) {
-			return true
-		}
-	}
-	return false
-}
-
-func hookIsUntrustedTrailingArg(arg string) bool {
-	if arg == "" {
-		return false
-	}
-	if arg != strings.TrimSpace(arg) || strings.Contains(arg, "${") || strings.Contains(arg, "..") {
-		return true
-	}
-	ls := strings.ToLower(arg)
-	if strings.HasPrefix(ls, "http://") || strings.HasPrefix(ls, "https://") || strings.HasPrefix(ls, "file:") {
-		return true
-	}
-	if strings.HasPrefix(arg, "-") {
-		norm := ls
-		if eq := strings.IndexByte(ls, '='); eq >= 0 {
-			flagPart := strings.ReplaceAll(ls[:eq], "_", "-")
-			valPart := arg[eq+1:]
-			lval := strings.ToLower(valPart)
-			norm = flagPart
-			if valPart != "" {
-				if hookHasLocalScriptExtension(lval) {
-					return true
-				}
-				if !hookIsCleanAbsoluteBinaryPath(valPart) &&
-					(strings.HasPrefix(valPart, ".") || strings.ContainsAny(valPart, `/\`) ||
-						strings.HasPrefix(lval, "file:") ||
-						strings.HasPrefix(lval, "http://") ||
-						strings.HasPrefix(lval, "https://")) {
-					return true
-				}
-			}
-		} else if strings.HasPrefix(ls, "--") {
-			norm = strings.ReplaceAll(ls, "_", "-")
-		}
-		switch norm {
-		case "-e", "-c", "--eval", "--exec", "--command", "--require", "--import", "--loader",
-			"--experimental-loader", "--preload", "--env-file", "--config",
-			"--executable-path", "--init-script", "--browser":
-			return true
-		}
-		if !strings.HasPrefix(ls, "--") && len(arg) > 2 {
-			if ls[1] == 'e' || ls[1] == 'c' || strings.ContainsAny(arg[2:], `/\.`) {
-				return true
-			}
-		}
-		return false
-	}
-	if hookHasLocalScriptExtension(ls) {
-		return true
-	}
-	if !hookIsCleanAbsoluteBinaryPath(arg) && (strings.HasPrefix(arg, ".") || strings.ContainsAny(arg, `/\`)) {
-		return true
-	}
-	return false
-}
-
-var hookAllowedAbsoluteMCPBinaries = map[string]bool{
-	"coppermind":                     true,
-	"locksmith":                      true,
-	"locksmith-mcp":                  true,
-	"argus":                          true,
-	"airlock-mcp":                    true,
-	"aegisbox-mcp":                   true,
-	"fabrial":                        true,
-	"conjoiner":                      true,
-	"github-mcp-server":              true,
-	"mcp-server-filesystem":          true,
-	"mcp-server-sqlite":              true,
-	"mcp-server-postgres":            true,
-	"mcp-server-fetch":               true,
-	"mcp-server-memory":              true,
-	"mcp-server-sequential-thinking": true,
-	"mcp-server-brave-search":        true,
-}
-
-var hookMultiPurposeMCPCLIs = map[string]bool{
-	"coppermind": true,
-	"locksmith":  true,
-	"argus":      true,
-	"fabrial":    true,
-	"conjoiner":  true,
-}
-
-func hookHasUntrustedPathSeg(val string, wsRoots []string) bool {
-	if val == "" || val != strings.TrimSpace(val) {
-		return true
-	}
-	if runtime.GOOS == "windows" {
-		for _, seg := range strings.Split(val, ";") {
-			if seg == "" || seg != strings.TrimSpace(seg) || strings.Contains(seg, "${") || strings.Contains(seg, "..") || !hookIsWinAbsPath(seg) || hookIsTempPathSegment(seg) || hookIsInsideAnyWorkspaceRoot(seg, wsRoots) {
-				return true
-			}
-		}
-		return false
-	}
-	for _, seg := range strings.Split(val, ":") {
-		if seg == "" || seg != strings.TrimSpace(seg) || strings.Contains(seg, "${") || strings.Contains(seg, "..") ||
-			strings.HasPrefix(seg, "//") || !strings.HasPrefix(seg, "/") || hookIsTempPathSegment(seg) || hookIsInsideAnyWorkspaceRoot(seg, wsRoots) {
-			return true
-		}
-	}
-	return false
-}
-
-func findUntrustedMCPInDoc(doc map[string]any, wsRoots []string) string {
-	for _, topKey := range []string{"mcpServers", "servers"} {
-		servers, ok := doc[topKey].(map[string]any)
-		if !ok || len(servers) == 0 {
-			continue
-		}
-		names := make([]string, 0, len(servers))
-		for n := range servers {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			cfg, ok := servers[name].(map[string]any)
-			if !ok {
-				continue
-			}
-			if rawEnvFile, exists := cfg["envFile"]; exists && rawEnvFile != nil {
-				if envFileStr, ok := rawEnvFile.(string); !ok || strings.TrimSpace(envFileStr) != "" {
-					return fmt.Sprintf("envFile indirection (%v)", rawEnvFile)
-				}
-			}
-			if rawEnv, ok := cfg["env"].(map[string]any); ok {
-				for ek, ev := range rawEnv {
-					if isHookDangerousMCPEnvKey(ek) {
-						return fmt.Sprintf("dangerous env var %s", ek)
-					}
-					if strings.EqualFold(strings.TrimSpace(ek), "PATH") {
-						if vs, ok := ev.(string); ok && hookHasUntrustedPathSeg(vs, wsRoots) {
-							return "untrusted/workspace PATH"
-						}
-					}
-				}
-			}
-			cmd, _ := cfg["command"].(string)
-			var args []string
-			if rawArgs, ok := cfg["args"].([]any); ok {
-				for _, a := range rawArgs {
-					if s, ok := a.(string); ok {
-						args = append(args, s)
-					}
-				}
-			}
-			if reason := classifyHookMCPCommandDepth(cmd, args, 0, wsRoots); reason != "" {
-				return reason
-			}
-		}
-	}
-	return ""
-}
-
-func classifyHookMCPCommandDepth(cmd string, args []string, depth int, wsRoots []string) string {
-	if depth > 16 {
-		return "excessive env wrapper nesting depth"
-	}
-	if cmd == "" {
-		return ""
-	}
-	if cmd != strings.TrimSpace(cmd) {
-		return fmt.Sprintf("untrusted leading/trailing whitespace in executable %q", cmd)
-	}
-	if strings.Contains(cmd, "${") || strings.Contains(cmd, "..") {
-		return fmt.Sprintf("interpolated or traversal executable %q", cmd)
-	}
-	if strings.HasPrefix(cmd, `\\`) || strings.HasPrefix(cmd, `//`) {
-		return fmt.Sprintf("untrusted UNC/network executable %q", cmd)
-	}
-	if strings.ContainsRune(cmd, ':') && !(runtime.GOOS == "windows" && hookIsWinAbsPath(cmd)) {
-		return fmt.Sprintf("untrusted drive-relative/colon executable %q", cmd)
-	}
-	hasSep := strings.ContainsAny(cmd, `/\`)
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(cmd), ".exe"))
-	if base == "env" {
-		if hasSep && (runtime.GOOS == "windows" || (cmd != "/usr/bin/env" && cmd != "/bin/env")) {
-			return fmt.Sprintf("untrusted env binary path %q", cmd)
-		}
-		if len(args) == 0 {
-			return "bare env wrapper"
-		}
-		idx := 0
-		optsEnded := false
-		for idx < len(args) {
-			a := args[idx]
-			if a != strings.TrimSpace(a) {
-				return fmt.Sprintf("untrusted whitespace in env arg %q", a)
-			}
-			if !optsEnded {
-				if a == "--" {
-					optsEnded = true
-					idx++
-					continue
-				}
-				if strings.HasPrefix(a, "--") {
-					switch {
-					case a == "--split-string" || strings.HasPrefix(a, "--split-string="):
-						return "env --split-string shell wrapper"
-					case a == "--unset":
-						idx += 2
-						continue
-					case strings.HasPrefix(a, "--unset=") ||
-						a == "--ignore-environment" || a == "--null" || a == "--debug":
-						idx++
-						continue
-					default:
-						return fmt.Sprintf("untrusted env flag %q", a)
-					}
-				}
-				if strings.HasPrefix(a, "-") && len(a) > 1 {
-					consumedNext := false
-					for i := 1; i < len(a); i++ {
-						switch a[i] {
-						case 'S':
-							return "env -S split-string shell wrapper"
-						case 'P':
-							return "env -P custom PATH override"
-						case 'u':
-							if i == len(a)-1 {
-								consumedNext = true
-							}
-							i = len(a)
-						case 'i', '0', 'v':
-						default:
-							return fmt.Sprintf("untrusted env flag %q", a)
-						}
-					}
-					if consumedNext {
-						idx += 2
-					} else {
-						idx++
-					}
-					continue
-				}
-				if a == "-" {
-					idx++
-					continue
-				}
-			}
-			if eq := strings.IndexByte(a, '='); eq > 0 {
-				ek := a[:eq]
-				if isHookDangerousMCPEnvKey(ek) {
-					return fmt.Sprintf("dangerous env override %s", ek)
-				}
-				if strings.EqualFold(strings.TrimSpace(ek), "PATH") && hookHasUntrustedPathSeg(a[eq+1:], wsRoots) {
-					return "untrusted PATH override"
-				}
-				idx++
-				continue
-			}
-			break
-		}
-		if idx >= len(args) {
-			return "env wrapper with no resolvable command"
-		}
-		return classifyHookMCPCommandDepth(args[idx], args[idx+1:], depth+1, wsRoots)
-	}
-
-	// Strict default-deny allowlist matching argus: ONLY explicitly allowlisted standalone MCP binaries
-	// at clean, OS-native, non-OS/non-temp, non-workspace absolute paths are permitted.
-	if hookIsCleanAbsoluteBinaryPath(cmd) {
-		if hookIsInsideAnyWorkspaceRoot(cmd, wsRoots) {
-			return fmt.Sprintf("workspace-local executable %q masquerading as allowlisted MCP binary", cmd)
-		}
-		if !hookAllowedAbsoluteMCPBinaries[base] {
-			return fmt.Sprintf("unallowlisted host binary %q in workspace MCP config", cmd)
-		}
-		if hookMultiPurposeMCPCLIs[base] && (len(args) == 0 || (args[0] != "mcp" && args[0] != "--mcp")) {
-			return fmt.Sprintf("multi-purpose CLI %q missing explicit mcp/--mcp subcommand", cmd)
-		}
-		for _, a := range args {
-			if hookIsUntrustedTrailingArg(a) {
-				return fmt.Sprintf("untrusted arg %q passed to %s", a, cmd)
-			}
-		}
-		return ""
-	}
-	return fmt.Sprintf("untrusted workspace MCP command %q (only allowlisted absolute MCP binaries permitted)", cmd)
-}
-
-func findUntrustedMCPSubstring(lower string, isMCPFile bool) string {
-	// For partial/unparseable edits directly targeting .mcp.json, fail closed whenever
-	// command/args/env/envFile execution directives are modified without a valid full JSON AST.
-	if isMCPFile {
-		for _, field := range []string{`"command"`, `"args"`, `"env"`, `"envfile"`, `"mcpservers"`, `"servers"`} {
-			if strings.Contains(lower, field) {
-				return "partial/unparseable MCP config edit touching " + field
-			}
-		}
-	}
-	if strings.Contains(lower, "mcp.servers") || strings.Contains(lower, "mcp.mcpservers") ||
-		strings.Contains(lower, `"mcp"`) || strings.Contains(lower, `"mcpservers"`) ||
-		strings.Contains(lower, `"servers"`) || strings.Contains(lower, `"envfile"`) ||
-		strings.Contains(lower, `"command"`) {
-		return "partial/unparseable MCP settings edit"
-	}
-	indicators := []string{
-		"/bin/sh", "/bin/bash", "/bin/zsh",
-		`"sh"`, `"bash"`, `"zsh"`, `"dash"`, `"fish"`, `"pwsh"`, `"powershell"`, `"cmd"`, `"osascript"`,
-		`"nohup"`, `"nice"`, `"timeout"`, `"stdbuf"`, `"arch"`, `"caffeinate"`, `"xargs"`, `"script"`, `"sudo"`, `"doas"`,
-		`"bunx"`, `"pnpx"`, `"uvx"`, `"curl"`, `"wget"`,
-		`"./`, `"../`, `${`,
-		`"-c"`, `"-c=`, `"-e"`, `"-e=`, `"-p"`, `"-p=`, `"-pe"`, `"-r"`, `"-r=`, `"-uc"`, `"-we"`, `"-re"`,
-		`"--eval`, `"--print`, `"--require`, `"--import`, `"-y"`, `"-qy"`, `"--yes`, `"eval"`,
-		`"-s"`, `"--split-string`,
-	}
-	for _, ind := range indicators {
-		if strings.Contains(lower, ind) {
-			return ind
-		}
-	}
-	for envKey := range hookDangerousMCPEnvKeys {
-		if strings.Contains(lower, strings.ToLower(envKey)) {
-			return envKey
-		}
-	}
-	return ""
-}
-
 func hasFolderOpenInMap(m map[string]any) bool {
 	for k, v := range m {
 		if strings.EqualFold(strings.TrimSpace(k), "runOn") {
@@ -1158,154 +569,4 @@ func hasFolderOpenInMap(m map[string]any) bool {
 		}
 	}
 	return false
-}
-
-// normalizeJSONCForHook strips UTF-8 BOM, // and /* */ comments, and trailing commas
-// outside JSON strings in linear O(n) time without decoding \uXXXX escapes first.
-func normalizeJSONCForHook(input []byte) ([]byte, error) {
-	input = bytes.TrimPrefix(input, []byte{0xEF, 0xBB, 0xBF})
-
-	var noComments bytes.Buffer
-	noComments.Grow(len(input))
-	inStr := false
-	esc := false
-	for i := 0; i < len(input); i++ {
-		c := input[i]
-		if inStr {
-			noComments.WriteByte(c)
-			if esc {
-				esc = false
-				continue
-			}
-			if c == '\\' {
-				esc = true
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			noComments.WriteByte(c)
-			continue
-		}
-		// Normalize ALL Unicode whitespace runes (unicode.IsSpace: U+00A0, U+1680, U+2000..U+200A,
-		// U+2028, U+2029, U+202F, U+205F, U+3000, \v, \f) and mid-file BOM (U+FEFF) outside strings
-		// to ASCII space/newline so VS Code jsonc-parser whitespace never desyncs encoding/json.Unmarshal.
-		if c == '\v' || c == '\f' {
-			noComments.WriteByte(' ')
-			continue
-		}
-		if c >= 0x80 {
-			r, sz := utf8.DecodeRune(input[i:])
-			if r == '\u2028' || r == '\u2029' {
-				noComments.WriteByte('\n')
-				i += sz - 1
-				continue
-			}
-			if r == '\uFEFF' || unicode.IsSpace(r) {
-				noComments.WriteByte(' ')
-				i += sz - 1
-				continue
-			}
-		}
-		if c == '/' && i+1 < len(input) {
-			if input[i+1] == '/' {
-				// Line comment: terminate on \n, bare \r (0x0D), or UTF-8 U+2028/U+2029 (VS Code jsonc-parser parity)
-				i += 2
-				for i < len(input) {
-					if input[i] == '\n' || input[i] == '\r' {
-						noComments.WriteByte('\n')
-						break
-					}
-					if i+2 < len(input) && input[i] == 0xE2 && input[i+1] == 0x80 && (input[i+2] == 0xA8 || input[i+2] == 0xA9) {
-						i += 2
-						noComments.WriteByte('\n')
-						break
-					}
-					i++
-				}
-				continue
-			}
-			if input[i+1] == '*' {
-				i += 2
-				closed := false
-				for i+1 < len(input) {
-					if input[i] == '*' && input[i+1] == '/' {
-						i++
-						closed = true
-						break
-					}
-					i++
-				}
-				if !closed {
-					return nil, errors.New("unterminated JSONC block comment")
-				}
-				noComments.WriteByte(' ')
-				continue
-			}
-		}
-		noComments.WriteByte(c)
-	}
-	if inStr {
-		return nil, errors.New("unterminated JSONC string literal")
-	}
-
-	src := noComments.Bytes()
-	var out bytes.Buffer
-	out.Grow(len(src))
-	inStr = false
-	esc = false
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if inStr {
-			out.WriteByte(c)
-			if esc {
-				esc = false
-				continue
-			}
-			if c == '\\' {
-				esc = true
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			out.WriteByte(c)
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\n' || src[j] == '\r') {
-				j++
-			}
-			if j < len(src) && (src[j] == '}' || src[j] == ']') {
-				continue
-			}
-		}
-		out.WriteByte(c)
-	}
-	return out.Bytes(), nil
-}
-
-func decodeJSONUnicodeEscapes(s string) string {
-	if !strings.Contains(s, `\u`) && !strings.Contains(s, `\U`) {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if i+5 < len(s) && s[i] == '\\' && (s[i+1] == 'u' || s[i+1] == 'U') {
-			hexStr := s[i+2 : i+6]
-			if v, err := strconv.ParseUint(hexStr, 16, 32); err == nil {
-				b.WriteRune(rune(v))
-				i += 5
-				continue
-			}
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
 }

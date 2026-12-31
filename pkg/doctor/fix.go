@@ -7,15 +7,21 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/bonjoski/airlock/pkg/secrets"
-	"github.com/bonjoski/kit/fsconfine"
 	"github.com/bonjoski/fabrial/pkg/pillars"
 	"github.com/bonjoski/fabrial/pkg/router"
+	"github.com/bonjoski/kit/fsconfine"
 )
+
+// HealthInspector abstracts health inspection for remediation.
+type HealthInspector interface {
+	InspectAll(ctx context.Context, projectDir string) []PillarHealth
+}
 
 // DaemonManager abstracts daemon lifecycle management for remediation.
 type DaemonManager interface {
@@ -34,14 +40,27 @@ type FixAction struct {
 
 // Fixer orchestrates automated remediation for degraded or offline fabric components.
 type Fixer struct {
-	inspector     *Inspector
+	inspector     HealthInspector
 	daemonManager DaemonManager
 	projectDir    string
 }
 
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewFixer creates a Fixer instance.
-func NewFixer(inspector *Inspector, dm DaemonManager, projectDir string) *Fixer {
-	if inspector == nil {
+func NewFixer(inspector HealthInspector, dm DaemonManager, projectDir string) *Fixer {
+	if isNilInterface(inspector) {
 		inspector = NewInspector(1 * time.Second)
 	}
 	if projectDir == "" {
@@ -178,9 +197,10 @@ func (f *Fixer) FixAll(ctx context.Context) ([]FixAction, []PillarHealth) {
 // FixPillar remediates a specific named pillar and returns the actions taken with updated health.
 func (f *Fixer) FixPillar(ctx context.Context, pillar PillarID) ([]FixAction, PillarHealth) {
 	if p, ok := pillars.IsKnownPillar(string(pillar)); ok {
-		req := f.inspector.resolveRequirements(f.projectDir)
+		in, _ := f.inspector.(*Inspector)
+		req := in.resolveRequirements(f.projectDir)
 		if req.HasPolicyPin(p) {
-			res := f.inspector.resolver().Resolve(p, req)
+			res := in.resolver().Resolve(p, req)
 			if res.State == pillars.StateRequiredMissing {
 				return []FixAction{
 					{

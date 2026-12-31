@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -32,14 +33,28 @@ const (
 	maxRequestBodyBytes = 1 << 20
 )
 
+// DoctorInspector abstracts pillar health inspection for the control plane server.
+type DoctorInspector interface {
+	InspectAll(ctx context.Context, projectDir string) []doctor.PillarHealth
+}
+
+// ServiceSupervisor abstracts daemon supervision for the control plane server.
+type ServiceSupervisor interface {
+	doctor.DaemonManager
+	StatusAll(ctx context.Context) []supervisor.ServiceStatus
+	GetService(name string) (supervisor.ServiceDef, bool)
+	StartService(ctx context.Context, def supervisor.ServiceDef) supervisor.ServiceStatus
+	StopService(ctx context.Context, def supervisor.ServiceDef) supervisor.ServiceStatus
+}
+
 // Config holds runtime configuration for the Fabrial API server.
 type Config struct {
 	SocketPath string
 	TCPAddr    string
 	TokenPath  string
 	AuthToken  string
-	Doctor     *doctor.Inspector
-	Supervisor *supervisor.Supervisor
+	Doctor     DoctorInspector
+	Supervisor ServiceSupervisor
 }
 
 // DefaultSocketPath returns the standard location for ~/.fabrial/fabrial.sock.
@@ -92,6 +107,19 @@ type Server struct {
 	errCh       chan error
 }
 
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewServer initializes a new Fabrial control plane server with a 0600 bearer token.
 func NewServer(cfg Config) *Server {
 	if cfg.SocketPath == "" {
@@ -100,10 +128,10 @@ func NewServer(cfg Config) *Server {
 	if cfg.TokenPath == "" {
 		cfg.TokenPath = DefaultTokenPath()
 	}
-	if cfg.Doctor == nil {
+	if isNilInterface(cfg.Doctor) {
 		cfg.Doctor = doctor.NewInspector(500 * time.Millisecond)
 	}
-	if cfg.Supervisor == nil {
+	if isNilInterface(cfg.Supervisor) {
 		cfg.Supervisor = supervisor.NewDefaultSupervisor()
 	}
 

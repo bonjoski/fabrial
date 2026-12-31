@@ -166,3 +166,44 @@ func TestFixer_PinnedPillarMissing_FailClosed(t *testing.T) {
 		t.Fatalf("expected CheckRequiredHealth exit 126, got %v", ffe)
 	}
 }
+
+type customStubHealthInspector struct {
+	reports []PillarHealth
+}
+
+func (c *customStubHealthInspector) InspectAll(context.Context, string) []PillarHealth {
+	return c.reports
+}
+
+func TestFixer_CustomHealthInspector_PinnedPillarFailClosed(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PATH", t.TempDir())
+
+	workDir := t.TempDir()
+	digest := strings.Repeat("b", 64)
+	if err := os.WriteFile(filepath.Join(workDir, "fabrial.yaml"), []byte("version: \"1\"\npillar_digests:\n  argus: \""+digest+"\"\n"), 0644); err != nil {
+		t.Fatalf("write fabrial.yaml: %v", err)
+	}
+
+	dm := newMockDaemonManager()
+	fixer := NewFixer(&customStubHealthInspector{}, dm, workDir)
+
+	actions, rep := fixer.FixPillar(ctx, PillarArgus)
+	if rep.Status != StatusOffline || !rep.Required {
+		t.Fatalf("expected StatusOffline+Required for custom HealthInspector, got %+v", rep)
+	}
+	if len(actions) == 0 || actions[0].Success {
+		t.Fatalf("expected failing action for pinned pillar, got %+v", actions)
+	}
+	if dm.started["argus"] {
+		t.Fatalf("custom HealthInspector must not bypass pinned-pillar fail-closed guard and start argus")
+	}
+
+	var nilCustom *customStubHealthInspector
+	fallbackFixer := NewFixer(nilCustom, dm, workDir)
+	if _, ok := fallbackFixer.inspector.(*Inspector); !ok {
+		t.Fatalf("expected custom typed-nil HealthInspector to fall back to *Inspector, got %T", fallbackFixer.inspector)
+	}
+}
