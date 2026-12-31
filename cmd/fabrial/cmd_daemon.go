@@ -53,7 +53,24 @@ Flags:
 		case a == "--wait":
 			waitReady = true
 		case a == "--timeout":
-			if i+1 >= len(args) {
+			if i+1 < len(args) {
+				val := args[i+1]
+				d, err := time.ParseDuration(val)
+				if err != nil || d <= 0 {
+					ffe := &ux.FixForwardError{
+						Tool:           "fabrial",
+						Code:           "FABRIAL_INVALID_TIMEOUT",
+						Summary:        fmt.Sprintf("Invalid --timeout duration %q", val),
+						RemediationCmd: "fabrial daemon start --wait --timeout 10s",
+						WhyOneLiner:    "Provide a positive duration such as 5s or 10s.",
+						ExitCode:       2,
+					}
+					_ = ffe.Render(stderr, asJSON, showWhy)
+					return 2
+				}
+				waitTimeout = d
+				i++
+			} else {
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_MISSING_FLAG_VALUE",
@@ -65,21 +82,6 @@ Flags:
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				return 2
 			}
-			d, err := time.ParseDuration(args[i+1])
-			if err != nil || d <= 0 {
-				ffe := &ux.FixForwardError{
-					Tool:           "fabrial",
-					Code:           "FABRIAL_INVALID_TIMEOUT",
-					Summary:        fmt.Sprintf("Invalid --timeout duration %q", args[i+1]),
-					RemediationCmd: "fabrial daemon start --wait --timeout 10s",
-					WhyOneLiner:    "Provide a positive duration such as 5s or 10s.",
-					ExitCode:       2,
-				}
-				_ = ffe.Render(stderr, asJSON, showWhy)
-				return 2
-			}
-			waitTimeout = d
-			i++
 		case strings.HasPrefix(a, "--timeout="):
 			val := a[len("--timeout="):]
 			d, err := time.ParseDuration(val)
@@ -119,8 +121,8 @@ Flags:
 			})
 		} else {
 			if header != "" {
-				fmt.Fprintln(stdout, header)
-				fmt.Fprintln(stdout, strings.Repeat("─", 65))
+				_, _ = fmt.Fprintln(stdout, header)
+				_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
 			}
 			for _, s := range statuses {
 				icon := "✅"
@@ -131,11 +133,11 @@ Flags:
 				if s.PID > 0 {
 					pidStr = fmt.Sprintf(" (PID %d)", s.PID)
 				}
-				fmt.Fprintf(stdout, "%s %-12s [%-7s] %s%s\n", icon, s.Name, s.State, s.Message, pidStr)
+				_, _ = fmt.Fprintf(stdout, "%s %-12s [%-7s] %s%s\n", icon, s.Name, s.State, s.Message, pidStr)
 			}
-			fmt.Fprintln(stdout, strings.Repeat("─", 65))
+			_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
 			if footer != "" {
-				fmt.Fprintln(stdout, footer)
+				_, _ = fmt.Fprintln(stdout, footer)
 			}
 		}
 		if ffe := sup.CheckRequiredStatuses(statuses); ffe != nil {
@@ -170,13 +172,13 @@ Flags:
 			})
 			return 0
 		}
-		fmt.Fprintln(stdout, "💎 Stopping Fabrial Sovereign Security Fabric Resident Daemons...")
-		fmt.Fprintln(stdout, strings.Repeat("─", 65))
+		_, _ = fmt.Fprintln(stdout, "💎 Stopping Fabrial Sovereign Security Fabric Resident Daemons...")
+		_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
 		for _, s := range statuses {
-			fmt.Fprintf(stdout, "✔ %-12s: %s\n", s.Name, s.Message)
+			_, _ = fmt.Fprintf(stdout, "✔ %-12s: %s\n", s.Name, s.Message)
 		}
-		fmt.Fprintln(stdout, strings.Repeat("─", 65))
-		fmt.Fprintln(stdout, "💎 All resident fabric daemons stopped.")
+		_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
+		_, _ = fmt.Fprintln(stdout, "💎 All resident fabric daemons stopped.")
 		return 0
 
 	case "restart":
@@ -309,7 +311,11 @@ func handleCircuitBreaker(args []string) {
 	case "status":
 		fmt.Println("💎 Fabrial Circuit Breaker Status:")
 		fmt.Printf("   Socket: %s\n", sockPath)
-		if conn, err := net.DialTimeout("unix", sockPath, 200*time.Millisecond); err == nil {
+		dialer := net.Dialer{Timeout: 200 * time.Millisecond}
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		// #nosec G704 -- local Unix domain socket status probe (non-HTTP)
+		if conn, err := dialer.DialContext(ctx, "unix", sockPath); err == nil {
 			_ = conn.Close()
 			fmt.Println("   State:  ● Active")
 		} else {

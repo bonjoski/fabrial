@@ -33,9 +33,10 @@ func stripJSONCCommentsAndWhitespace(input []byte) ([]byte, error) {
 				esc = false
 				continue
 			}
-			if c == '\\' {
+			switch c {
+			case '\\':
 				esc = true
-			} else if c == '"' {
+			case '"':
 				inStr = false
 			}
 			continue
@@ -122,9 +123,10 @@ func stripJSONCTrailingCommas(src []byte) []byte {
 				esc = false
 				continue
 			}
-			if c == '\\' {
+			switch c {
+			case '\\':
 				esc = true
-			} else if c == '"' {
+			case '"':
 				inStr = false
 			}
 			continue
@@ -157,7 +159,7 @@ func decodeJSONUnicodeEscapes(s string) string {
 	for i := 0; i < len(s); i++ {
 		if i+5 < len(s) && s[i] == '\\' && (s[i+1] == 'u' || s[i+1] == 'U') {
 			hexStr := s[i+2 : i+6]
-			if v, err := strconv.ParseUint(hexStr, 16, 32); err == nil {
+			if v, err := strconv.ParseUint(hexStr, 16, 32); err == nil && v <= utf8.MaxRune {
 				b.WriteRune(rune(v))
 				i += 5
 				continue

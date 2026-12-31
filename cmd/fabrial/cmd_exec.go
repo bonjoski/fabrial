@@ -5,16 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/bonjoski/fabrial/pkg/epvp"
 	"github.com/bonjoski/fabrial/pkg/router"
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
-
-func handleExec(args []string) {
-	os.Exit(runExec(args, os.Stdout, os.Stderr))
-}
 
 func runExec(args []string, stdout, stderr io.Writer) int {
 	return runExecWithPolicy(args, stdout, stderr, epvp.Policy{}, false)
@@ -68,7 +63,7 @@ func runExecWithPolicy(args []string, stdout, stderr io.Writer, activePolicy epv
 		if code, ok := renderFixForwardIfPresent(err, stderr, errJSON, showWhy); ok {
 			return code
 		}
-		fmt.Fprintf(stderr, "fabrial: routing error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "fabrial: routing error: %v\n", err)
 		return 1
 	}
 
@@ -97,7 +92,7 @@ func runExecWithPolicy(args []string, stdout, stderr io.Writer, activePolicy epv
 		if code, ok := renderFixForwardIfPresent(err, stderr, errJSON, showWhy); ok {
 			return code
 		}
-		fmt.Fprintf(stderr, "fabrial: execution error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "fabrial: execution error: %v\n", err)
 		return exitCode
 	}
 

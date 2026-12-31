@@ -17,10 +17,6 @@ import (
 	"github.com/bonjoski/fabrial/pkg/ux"
 )
 
-func handleSession(args []string) {
-	handleSessionWithPolicy(args, epvp.Policy{}, false)
-}
-
 func handleSessionWithPolicy(args []string, activePolicy epvp.Policy, policyActive bool) {
 	code := runSessionWithPolicy(args, os.Stdout, os.Stderr, activePolicy, policyActive)
 	if code != 0 {
@@ -78,7 +74,36 @@ Subcommands:
 				_, _ = fmt.Fprintln(stdout, "Usage: fabrial session begin [--ttl 30m] [--scopes read,build,test,lint] [--no-bio] [--non-interactive] [--proxy <addr>] [--json]")
 				return 0
 			case "--ttl":
-				if i+1 >= len(subArgs) || strings.HasPrefix(subArgs[i+1], "-") {
+				if i+1 < len(subArgs) {
+					val := subArgs[i+1]
+					if strings.HasPrefix(val, "-") {
+						ffe := &ux.FixForwardError{
+							Tool:           "fabrial",
+							Code:           "FABRIAL_MISSING_FLAG_VALUE",
+							Summary:        "Flag --ttl requires a positive duration (e.g. 30m)",
+							RemediationCmd: "fabrial session begin --ttl 30m --no-bio --non-interactive",
+							WhyOneLiner:    "Provide a Go duration like 15m or 1h after --ttl.",
+							ExitCode:       2,
+						}
+						_ = ffe.Render(stderr, asJSON, showWhy)
+						return 2
+					}
+					d, err := time.ParseDuration(val)
+					if err != nil || d <= 0 {
+						ffe := &ux.FixForwardError{
+							Tool:           "fabrial",
+							Code:           "FABRIAL_SESSION_INVALID_TTL",
+							Summary:        fmt.Sprintf("Invalid --ttl duration %q", val),
+							RemediationCmd: "fabrial session begin --ttl 30m --no-bio --non-interactive",
+							WhyOneLiner:    "Provide a positive duration such as 15m or 30m after --ttl.",
+							ExitCode:       2,
+						}
+						_ = ffe.Render(stderr, asJSON, showWhy)
+						return 2
+					}
+					ttl = d
+					i++
+				} else {
 					ffe := &ux.FixForwardError{
 						Tool:           "fabrial",
 						Code:           "FABRIAL_MISSING_FLAG_VALUE",
@@ -90,23 +115,24 @@ Subcommands:
 					_ = ffe.Render(stderr, asJSON, showWhy)
 					return 2
 				}
-				d, err := time.ParseDuration(subArgs[i+1])
-				if err != nil || d <= 0 {
-					ffe := &ux.FixForwardError{
-						Tool:           "fabrial",
-						Code:           "FABRIAL_SESSION_INVALID_TTL",
-						Summary:        fmt.Sprintf("Invalid --ttl duration %q", subArgs[i+1]),
-						RemediationCmd: "fabrial session begin --ttl 30m --no-bio --non-interactive",
-						WhyOneLiner:    "Provide a positive duration such as 15m or 30m after --ttl.",
-						ExitCode:       2,
-					}
-					_ = ffe.Render(stderr, asJSON, showWhy)
-					return 2
-				}
-				ttl = d
-				i++
 			case "--scopes":
-				if i+1 >= len(subArgs) || strings.HasPrefix(subArgs[i+1], "-") || strings.TrimSpace(subArgs[i+1]) == "" {
+				if i+1 < len(subArgs) {
+					val := subArgs[i+1]
+					if strings.HasPrefix(val, "-") || strings.TrimSpace(val) == "" {
+						ffe := &ux.FixForwardError{
+							Tool:           "fabrial",
+							Code:           "FABRIAL_MISSING_FLAG_VALUE",
+							Summary:        "Flag --scopes requires a comma-separated scope list",
+							RemediationCmd: "fabrial session begin --scopes read,build,test,lint --no-bio --non-interactive",
+							WhyOneLiner:    "Provide a non-empty comma-separated scope list after --scopes.",
+							ExitCode:       2,
+						}
+						_ = ffe.Render(stderr, asJSON, showWhy)
+						return 2
+					}
+					scopes = strings.Split(val, ",")
+					i++
+				} else {
 					ffe := &ux.FixForwardError{
 						Tool:           "fabrial",
 						Code:           "FABRIAL_MISSING_FLAG_VALUE",
@@ -118,14 +144,29 @@ Subcommands:
 					_ = ffe.Render(stderr, asJSON, showWhy)
 					return 2
 				}
-				scopes = strings.Split(subArgs[i+1], ",")
-				i++
 			case "--no-bio":
 				biometric = false
 			case "--non-interactive":
 				nonInteractive = true
 			case "--proxy":
-				if i+1 >= len(subArgs) || strings.HasPrefix(subArgs[i+1], "-") || strings.TrimSpace(subArgs[i+1]) == "" {
+				if i+1 < len(subArgs) {
+					val := subArgs[i+1]
+					if strings.HasPrefix(val, "-") || strings.TrimSpace(val) == "" {
+						ffe := &ux.FixForwardError{
+							Tool:           "fabrial",
+							Code:           "FABRIAL_MISSING_FLAG_VALUE",
+							Summary:        "Flag --proxy requires an address argument",
+							RemediationCmd: "fabrial session begin --proxy 127.0.0.1:8080 --no-bio --non-interactive",
+							WhyOneLiner:    "Provide a proxy address after --proxy.",
+							ExitCode:       2,
+						}
+						_ = ffe.Render(stderr, asJSON, showWhy)
+						return 2
+					}
+					proxyAddr = val
+					explicitProxy = true
+					i++
+				} else {
 					ffe := &ux.FixForwardError{
 						Tool:           "fabrial",
 						Code:           "FABRIAL_MISSING_FLAG_VALUE",
@@ -137,9 +178,6 @@ Subcommands:
 					_ = ffe.Render(stderr, asJSON, showWhy)
 					return 2
 				}
-				proxyAddr = subArgs[i+1]
-				explicitProxy = true
-				i++
 			case "--json", "-json", "--json=true", "--json=1", "--json=false", "--json=0", "--why", "-why":
 			default:
 				if strings.HasPrefix(subArgs[i], "-") {
@@ -176,7 +214,7 @@ Subcommands:
 					ExitCode:       1,
 				}).Render(stderr, true, showWhy)
 			} else {
-				fmt.Fprintf(stderr, "❌ Session aborted (fail-closed): %v\n", epvpErr)
+				_, _ = fmt.Fprintf(stderr, "❌ Session aborted (fail-closed): %v\n", epvpErr)
 			}
 			return 1
 		}
@@ -185,7 +223,7 @@ Subcommands:
 			if code, ok := renderFixForwardIfPresent(proxyErr, stderr, asJSON, showWhy); ok {
 				return code
 			}
-			fmt.Fprintf(stderr, "Error creating session: %v\n", proxyErr)
+			_, _ = fmt.Fprintf(stderr, "Error creating session: %v\n", proxyErr)
 			return 1
 		}
 
@@ -201,12 +239,12 @@ Subcommands:
 			if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
 				return code
 			}
-			fmt.Fprintf(stderr, "Error creating session: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "Error creating session: %v\n", err)
 			return 1
 		}
 
 		if err := sm.SaveToFile(sessionFile); err != nil {
-			fmt.Fprintf(stderr, "Warning: failed to persist session: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "Warning: failed to persist session: %v\n", err)
 		}
 
 		if asJSON {
@@ -214,14 +252,14 @@ Subcommands:
 			return 0
 		}
 
-		fmt.Fprintln(stdout, "💎 Fabrial Ambient Master Session Created")
-		fmt.Fprintln(stdout, strings.Repeat("─", 65))
-		fmt.Fprintf(stdout, "✔ Session ID:    %s\n", grant.ID)
-		fmt.Fprintf(stdout, "✔ Valid Until:   %s (%v)\n", grant.ExpiresAt.Format(time.RFC3339), time.Until(grant.ExpiresAt).Round(time.Second))
-		fmt.Fprintf(stdout, "✔ Scopes:        %s\n", strings.Join(grant.Scopes, ", "))
-		fmt.Fprintln(stdout, strings.Repeat("─", 65))
-		fmt.Fprintln(stdout, "To export ambient environment for autonomous subagents and shell tools:")
-		fmt.Fprintln(stdout, "  eval $(fabrial session env)")
+		_, _ = fmt.Fprintln(stdout, "💎 Fabrial Ambient Master Session Created")
+		_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
+		_, _ = fmt.Fprintf(stdout, "✔ Session ID:    %s\n", grant.ID)
+		_, _ = fmt.Fprintf(stdout, "✔ Valid Until:   %s (%v)\n", grant.ExpiresAt.Format(time.RFC3339), time.Until(grant.ExpiresAt).Round(time.Second))
+		_, _ = fmt.Fprintf(stdout, "✔ Scopes:        %s\n", strings.Join(grant.Scopes, ", "))
+		_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
+		_, _ = fmt.Fprintln(stdout, "To export ambient environment for autonomous subagents and shell tools:")
+		_, _ = fmt.Fprintln(stdout, "  eval $(fabrial session env)")
 		return 0
 
 	case "child":
@@ -263,7 +301,7 @@ Subcommands:
 		}
 
 		if parentID == "" {
-			fmt.Fprintf(stderr, "Error: missing --parent session ID\n")
+			_, _ = fmt.Fprintf(stderr, "Error: missing --parent session ID\n")
 			return 1
 		}
 
@@ -300,14 +338,14 @@ Subcommands:
 
 		childGrant, err := sm.DeriveChildSession(context.Background(), session.SessionID(parentID), taskID, scopes)
 		if err != nil {
-			fmt.Fprintf(stderr, "Error deriving child session: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "Error deriving child session: %v\n", err)
 			return 1
 		}
 
 		_ = sm.SaveToFile(sessionFile)
 
-		fmt.Fprintf(stdout, "✔ Child Session Derived: %s (Parent: %s, Subtask: %s)\n", childGrant.ID, childGrant.ParentID, childGrant.SubtaskID)
-		fmt.Fprintf(stdout, "✔ Ephemeral TTL: %v | Zero Biometric Prompts\n", time.Until(childGrant.ExpiresAt).Round(time.Second))
+		_, _ = fmt.Fprintf(stdout, "✔ Child Session Derived: %s (Parent: %s, Subtask: %s)\n", childGrant.ID, childGrant.ParentID, childGrant.SubtaskID)
+		_, _ = fmt.Fprintf(stdout, "✔ Ephemeral TTL: %v | Zero Biometric Prompts\n", time.Until(childGrant.ExpiresAt).Round(time.Second))
 		return 0
 
 	case "env":
@@ -342,11 +380,11 @@ Subcommands:
 		}
 
 		if grant == nil {
-			fmt.Fprintf(stderr, "# No active Fabrial session found. Run 'fabrial session begin' first.\n")
+			_, _ = fmt.Fprintf(stderr, "# No active Fabrial session found. Run 'fabrial session begin' first.\n")
 			return 1
 		}
 
-		fmt.Fprint(stdout, session.FormatShellExport(grant.Environment))
+		_, _ = fmt.Fprint(stdout, session.FormatShellExport(grant.Environment))
 		return 0
 
 	case "list", "ls":
@@ -375,12 +413,12 @@ Subcommands:
 			return 0
 		}
 		if len(active) == 0 {
-			fmt.Fprintln(stdout, "No active Fabrial sessions found.")
+			_, _ = fmt.Fprintln(stdout, "No active Fabrial sessions found.")
 			return 0
 		}
 
-		fmt.Fprintf(stdout, "%-32s %-8s %-12s %-24s %s\n", "SESSION ID", "TYPE", "REMAINING", "SCOPES", "PARENT / TASK")
-		fmt.Fprintln(stdout, strings.Repeat("─", 90))
+		_, _ = fmt.Fprintf(stdout, "%-32s %-8s %-12s %-24s %s\n", "SESSION ID", "TYPE", "REMAINING", "SCOPES", "PARENT / TASK")
+		_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 90))
 		for _, g := range active {
 			sType := "CHILD"
 			if g.IsMaster {
@@ -394,26 +432,26 @@ Subcommands:
 				}
 			}
 			rem := time.Until(g.ExpiresAt).Round(time.Second).String()
-			fmt.Fprintf(stdout, "%-32s %-8s %-12s %-24s %s\n", g.ID, sType, rem, strings.Join(g.Scopes, ","), parentInfo)
+			_, _ = fmt.Fprintf(stdout, "%-32s %-8s %-12s %-24s %s\n", g.ID, sType, rem, strings.Join(g.Scopes, ","), parentInfo)
 		}
 		return 0
 
 	case "kill", "rm", "invalidate":
 		if len(subArgs) == 0 {
-			fmt.Fprintf(stderr, "Usage: fabrial session kill <session_id>\n")
+			_, _ = fmt.Fprintf(stderr, "Usage: fabrial session kill <session_id>\n")
 			return 1
 		}
 		id := subArgs[0]
 		if err := sm.InvalidateSession(context.Background(), session.SessionID(id)); err != nil {
-			fmt.Fprintf(stderr, "Error invalidating session: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "Error invalidating session: %v\n", err)
 			return 1
 		}
 		_ = sm.SaveToFile(sessionFile)
-		fmt.Fprintf(stdout, "✔ Session %s invalidated.\n", id)
+		_, _ = fmt.Fprintf(stdout, "✔ Session %s invalidated.\n", id)
 		return 0
 
 	default:
-		fmt.Fprintf(stderr, "Unknown session subcommand: %s\n", sub)
+		_, _ = fmt.Fprintf(stderr, "Unknown session subcommand: %s\n", sub)
 		return 1
 	}
 }
@@ -532,11 +570,11 @@ func runQueue(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	fmt.Fprintln(stdout, "📦 Fabrial Tier 2 MicroVM Concurrency Queue")
-	fmt.Fprintln(stdout, strings.Repeat("─", 65))
-	fmt.Fprintf(stdout, "✔ Active MicroVMs:    %d / %d slots\n", status.ActiveSlots, status.MaxSlots)
-	fmt.Fprintf(stdout, "✔ Queued Workloads:   %d (max capacity %d)\n", status.QueuedRequests, status.MaxQueueCapacity)
-	fmt.Fprintf(stdout, "✔ Saturation Status:  Healthy (host memory protected)\n")
-	fmt.Fprintln(stdout, strings.Repeat("─", 65))
+	_, _ = fmt.Fprintln(stdout, "📦 Fabrial Tier 2 MicroVM Concurrency Queue")
+	_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
+	_, _ = fmt.Fprintf(stdout, "✔ Active MicroVMs:    %d / %d slots\n", status.ActiveSlots, status.MaxSlots)
+	_, _ = fmt.Fprintf(stdout, "✔ Queued Workloads:   %d (max capacity %d)\n", status.QueuedRequests, status.MaxQueueCapacity)
+	_, _ = fmt.Fprintf(stdout, "✔ Saturation Status:  Healthy (host memory protected)\n")
+	_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 65))
 	return 0
 }

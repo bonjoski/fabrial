@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,9 +28,10 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	aiTarget := ""
 
 	for _, arg := range args {
-		if arg == "--json" {
+		switch arg {
+		case "--json":
 			asJSON = true
-		} else if arg == "--why" {
+		case "--why":
 			showWhy = true
 		}
 	}
@@ -44,7 +46,10 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		case "--why":
 			showWhy = true
 		case "--dir", "-d":
-			if i+1 >= len(args) {
+			if i+1 < len(args) {
+				targetDir = args[i+1]
+				i++
+			} else {
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_CHECK_MISSING_DIR",
@@ -57,10 +62,11 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				return ffe.ExitCode
 			}
-			targetDir = args[i+1]
-			i++
 		case "--base":
-			if i+1 >= len(args) {
+			if i+1 < len(args) {
+				baseRef = args[i+1]
+				i++
+			} else {
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_CHECK_MISSING_BASE",
@@ -72,10 +78,11 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				return ffe.ExitCode
 			}
-			baseRef = args[i+1]
-			i++
 		case "--ai-target":
-			if i+1 >= len(args) {
+			if i+1 < len(args) {
+				aiTarget = args[i+1]
+				i++
+			} else {
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_CHECK_MISSING_AI_TARGET",
@@ -87,8 +94,6 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				return ffe.ExitCode
 			}
-			aiTarget = args[i+1]
-			i++
 		case "help", "-h", "--help":
 			_, _ = fmt.Fprintln(stdout, `Usage: fabrial check [--diff] [--dir <path>] [--base <ref>] [--ai-target <local-url>] [--json] [--why]
 Worktree-local dry-run of the RFC-2026-11-22-48 diff-only paved-road PR gate (zero shared locks, zero Touch ID prompts).
@@ -103,6 +108,7 @@ Options:
 			return 0
 		default:
 			if strings.HasPrefix(arg, "-") {
+				// #nosec G101 -- static FixForwardError diagnostic literal, not a credential
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_CHECK_UNKNOWN_FLAG",
@@ -127,14 +133,15 @@ Options:
 		Timeout:  check.DefaultCheckTimeout,
 	})
 	if err != nil {
-		if ffe, ok := err.(*ux.FixForwardError); ok {
+		var ffe *ux.FixForwardError
+		if errors.As(err, &ffe) && ffe != nil {
 			_ = ffe.Render(stderr, asJSON, showWhy)
 			if ffe.ExitCode != 0 {
 				return ffe.ExitCode
 			}
 			return 1
 		}
-		ffe := &ux.FixForwardError{
+		fallback := &ux.FixForwardError{
 			Tool:           "fabrial",
 			Code:           "FABRIAL_CHECK_FAILED",
 			Summary:        err.Error(),
@@ -142,7 +149,7 @@ Options:
 			WhyOneLiner:    "Ensure the target worktree exists locally and retry.",
 			ExitCode:       1,
 		}
-		_ = ffe.Render(stderr, asJSON, showWhy)
+		_ = fallback.Render(stderr, asJSON, showWhy)
 		return 1
 	}
 
@@ -183,7 +190,7 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 	}
 
 	explanations := map[string]*ux.FixForwardError{
-		"init": {
+		"init": { // #nosec G101 -- static FixForwardError help text, not a credential
 			Tool:           "fabrial",
 			Code:           "FABRIAL_EXPLAIN_INIT",
 			Summary:        "Zero-config 60-second paved-road onboarding via `fabrial init`",
@@ -193,7 +200,7 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 			References:     []string{"docs/use-cases/01-sixty-second-paved-road-onboarding.md"},
 			ExitCode:       0,
 		},
-		"check": {
+		"check": { // #nosec G101 -- static FixForwardError help text, not a credential
 			Tool:           "fabrial",
 			Code:           "FABRIAL_EXPLAIN_CHECK",
 			Summary:        "Worktree-local dry-run of the diff-only PR gate (`fabrial check --diff`)",
@@ -203,7 +210,7 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 			References:     []string{"docs/use-cases/01-sixty-second-paved-road-onboarding.md", "RFC-2026-11-22-48"},
 			ExitCode:       0,
 		},
-		"sandbox": {
+		"sandbox": { // #nosec G101 -- static FixForwardError help text, not a credential
 			Tool:           "fabrial",
 			Code:           "FABRIAL_EXPLAIN_SANDBOX",
 			Summary:        "Dynamic two-tier local execution confinement (Airlock + Aegisbox)",
@@ -277,6 +284,7 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 
 	entry, ok := explanations[topic]
 	if !ok {
+		// #nosec G101 -- static FixForwardError diagnostic literal, not a credential
 		ffe := &ux.FixForwardError{
 			Tool:           "fabrial",
 			Code:           "FABRIAL_EXPLAIN_UNKNOWN_TOPIC",

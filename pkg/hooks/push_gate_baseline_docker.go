@@ -359,7 +359,6 @@ func inspectBaselineDockerfile(content string) (ruleID string, hint string, hasB
 			if len(inner) > 0 {
 				kw = strings.ToUpper(inner[0])
 				rest = strings.TrimSpace(rest[len(inner[0]):])
-				fields = inner
 			}
 		}
 		switch kw {

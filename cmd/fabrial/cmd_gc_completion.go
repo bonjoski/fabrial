@@ -277,7 +277,7 @@ func runGC(args []string, stdout, stderr io.Writer) int {
 		for _, e := range entries {
 			name := e.Name()
 			// Only consider temporary scratch files (e.g. sessions.json.<pid>.tmp or *.tmp.<nonce>); never touch symlinks, sockets, logs, or stores.
-			if !(strings.HasSuffix(name, ".tmp") || strings.Contains(name, ".tmp.")) {
+			if !strings.HasSuffix(name, ".tmp") && !strings.Contains(name, ".tmp.") {
 				continue
 			}
 			fi, lerr := root.Lstat(name)

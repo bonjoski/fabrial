@@ -63,7 +63,10 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 			noConjoinerWrap = true
 			conjoinerWrapSet = true
 		case "--target":
-			if i+1 >= len(args) {
+			if i+1 < len(args) {
+				targets = append(targets, args[i+1])
+				i++
+			} else {
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_INIT_MISSING_TARGET",
@@ -75,10 +78,11 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				return ffe.ExitCode
 			}
-			targets = append(targets, args[i+1])
-			i++
 		case "--dir", "-d":
-			if i+1 >= len(args) {
+			if i+1 < len(args) {
+				targetDir = args[i+1]
+				i++
+			} else {
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_INIT_MISSING_DIR",
@@ -91,8 +95,6 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				return ffe.ExitCode
 			}
-			targetDir = args[i+1]
-			i++
 		case "help", "-h", "--help":
 			_, _ = fmt.Fprintln(stdout, `Usage: fabrial init [--dir <path>] [--mcp|--hooks] [--apply|--rollback] [--dry-run] [--global] [--target <ide>] [--conjoiner-wrap|--no-conjoiner-wrap] [--non-interactive] [--json] [--why]
 Strictly read-only 60-second stack & AI SDK detector (writes zero YAML files).
@@ -118,6 +120,7 @@ Options:
 			return 0
 		default:
 			if strings.HasPrefix(arg, "-") {
+				// #nosec G101 -- static FixForwardError diagnostic literal, not a credential
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_INIT_UNKNOWN_FLAG",
@@ -196,7 +199,7 @@ Options:
 		}, dryRun)
 		if err != nil {
 			var ffe *ux.FixForwardError
-			if errors.As(err, &ffe) {
+			if errors.As(err, &ffe) && ffe != nil {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				if ffe.ExitCode != 0 {
 					return ffe.ExitCode
@@ -226,6 +229,7 @@ Options:
 	}
 
 	if applyMode && !mcpMode && !hooksMode {
+		// #nosec G101 -- static FixForwardError diagnostic literal, not a credential
 		ffe := &ux.FixForwardError{
 			Tool:           "fabrial",
 			Code:           "FABRIAL_INIT_APPLY_REQUIRES_MCP",
@@ -260,7 +264,7 @@ Options:
 		})
 		if err != nil {
 			var ffe *ux.FixForwardError
-			if errors.As(err, &ffe) {
+			if errors.As(err, &ffe) && ffe != nil {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				if ffe.ExitCode != 0 {
 					return ffe.ExitCode
@@ -287,14 +291,15 @@ Options:
 
 	res, err := initscan.Scan(initscan.ScanOptions{Dir: targetDir})
 	if err != nil {
-		if ffe, ok := err.(*ux.FixForwardError); ok {
+		var ffe *ux.FixForwardError
+		if errors.As(err, &ffe) && ffe != nil {
 			_ = ffe.Render(stderr, asJSON, showWhy)
 			if ffe.ExitCode != 0 {
 				return ffe.ExitCode
 			}
 			return 1
 		}
-		ffe := &ux.FixForwardError{
+		fallback := &ux.FixForwardError{
 			Tool:           "fabrial",
 			Code:           "FABRIAL_INIT_SCAN_FAILED",
 			Summary:        err.Error(),
@@ -302,7 +307,7 @@ Options:
 			WhyOneLiner:    "Ensure the target directory exists and is readable on your local workstation.",
 			ExitCode:       1,
 		}
-		_ = ffe.Render(stderr, asJSON, showWhy)
+		_ = fallback.Render(stderr, asJSON, showWhy)
 		return 1
 	}
 

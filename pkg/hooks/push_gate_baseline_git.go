@@ -70,6 +70,7 @@ func resolveGitRepoDir(ctx context.Context, gitChangeDir, gitWorkTree, gitDirArg
 		gctx, cancel := context.WithTimeout(ctx, 1*time.Second)
 		defer cancel()
 		gargs := []string{"-C", absTarget, "rev-parse", "--show-toplevel"}
+		// #nosec G204 -- gitBin from exec.LookPath("git"); repo-dir env overrides stripped; 1s timeout
 		cmd := exec.CommandContext(gctx, gitBin, gargs...)
 		cmd.Env = cleanGitSubprocessEnv("")
 		configureIsolatedSubprocess(cmd)
@@ -93,6 +94,7 @@ func isBareGitRepoDir(dir string) bool {
 func isInsideGitRepo(ctx context.Context, gitBin, dir string) bool {
 	gctx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
+	// #nosec G204 -- gitBin passed from runBaselineGitPushCheck exec.LookPath("git"); repo-dir env overrides stripped; 1s timeout
 	cmd := exec.CommandContext(gctx, gitBin, "-C", dir, "rev-parse", "--git-dir")
 	cmd.Env = cleanGitSubprocessEnv("")
 	configureIsolatedSubprocess(cmd)
@@ -241,6 +243,7 @@ func streamScanGitDiffForSecrets(ctx context.Context, gitBin string, args []stri
 	if errors.Is(gctx.Err(), context.DeadlineExceeded) {
 		return "", "", true, true
 	}
+	// #nosec G204 -- gitBin passed from runBaselineGitPushCheck exec.LookPath("git") with -c core.fsmonitor=false and 2s timeout
 	cmd := exec.CommandContext(gctx, gitBin, args...)
 	cmd.Env = cleanGitSubprocessEnv("")
 	configureIsolatedSubprocess(cmd)

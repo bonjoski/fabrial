@@ -47,7 +47,7 @@ func runAuth(args []string, stdout, stderr io.Writer) int {
 		handleAuthLogout()
 		return 0
 	default:
-		fmt.Fprintf(stderr, "Unknown auth command: %s (usage: fabrial auth [login|status|pull|logout])\n", sub)
+		_, _ = fmt.Fprintf(stderr, "Unknown auth command: %s (usage: fabrial auth [login|status|pull|logout])\n", sub)
 		return 1
 	}
 }
@@ -324,7 +324,7 @@ func runPolicyWithIO(args []string, projectDir string, stdin io.Reader, stdout, 
 			if code, ok := renderFixForwardIfPresent(err, stderr, wantsJSONOutput(args, stderr), argsWantWhy(args)); ok {
 				return code
 			}
-			fmt.Fprintf(stderr, "❌ Required pillar check failed: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "❌ Required pillar check failed: %v\n", err)
 			return pillars.ExitCodeRequiredMissing
 		}
 	}
@@ -345,25 +345,25 @@ func runPolicyPull(args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stdout, "Usage: fabrial auth pull [--json]")
 			return 0
 		case "--insecure", "--insecure-tls":
-			fmt.Fprintf(stderr, "Error: TLS certificate verification cannot be disabled; set FABRIAL_CA_CERT=<ca.pem> for local CAs\n")
+			_, _ = fmt.Fprintf(stderr, "Error: TLS certificate verification cannot be disabled; set FABRIAL_CA_CERT=<ca.pem> for local CAs\n")
 			return 1
 		}
 	}
 
-	fmt.Fprintln(stdout, "Pulling signed policy bundle from Fabrial control plane...")
+	_, _ = fmt.Fprintln(stdout, "Pulling signed policy bundle from Fabrial control plane...")
 	bundle, toolchain, err := auth.PullPolicy(insecure)
 	if err != nil {
-		fmt.Fprintf(stderr, "❌ Policy pull failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "❌ Policy pull failed: %v\n", err)
 		return 1
 	}
 
 	toolCount := 8
 
-	fmt.Fprintln(stdout, strings.Repeat("─", 75))
-	fmt.Fprintf(stdout, "✔ Policy bundle verified and cached! (Version %d, Tenant: %s)\n", bundle.Version, bundle.TenantID)
-	fmt.Fprintf(stdout, "✔ Blocked Syscalls:   %d prohibited (anti-loopback=%v)\n", len(bundle.Rule.BlockedSyscalls), bundle.Rule.BlockLoopbackNet)
-	fmt.Fprintf(stdout, "✔ Required Tiers:     %d command routing overrides\n", len(bundle.Rule.RequiredTiers))
-	fmt.Fprintf(stdout, "✔ Toolchain Policies: Synchronized across %d active sovereign tools (Argus allowed regs: %d)\n", toolCount, len(toolchain.Argus.AllowedRegistries))
-	fmt.Fprintln(stdout, strings.Repeat("─", 75))
+	_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 75))
+	_, _ = fmt.Fprintf(stdout, "✔ Policy bundle verified and cached! (Version %d, Tenant: %s)\n", bundle.Version, bundle.TenantID)
+	_, _ = fmt.Fprintf(stdout, "✔ Blocked Syscalls:   %d prohibited (anti-loopback=%v)\n", len(bundle.Rule.BlockedSyscalls), bundle.Rule.BlockLoopbackNet)
+	_, _ = fmt.Fprintf(stdout, "✔ Required Tiers:     %d command routing overrides\n", len(bundle.Rule.RequiredTiers))
+	_, _ = fmt.Fprintf(stdout, "✔ Toolchain Policies: Synchronized across %d active sovereign tools (Argus allowed regs: %d)\n", toolCount, len(toolchain.Argus.AllowedRegistries))
+	_, _ = fmt.Fprintln(stdout, strings.Repeat("─", 75))
 	return 0
 }

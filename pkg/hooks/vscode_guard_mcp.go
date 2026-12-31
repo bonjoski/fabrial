@@ -230,7 +230,7 @@ func classifyHookMCPCommandDepth(cmd string, args []string, depth int, wsRoots [
 	if strings.HasPrefix(cmd, `\\`) || strings.HasPrefix(cmd, `//`) {
 		return fmt.Sprintf("untrusted UNC/network executable %q", cmd)
 	}
-	if strings.ContainsRune(cmd, ':') && !(runtime.GOOS == "windows" && hookIsWinAbsPath(cmd)) {
+	if strings.ContainsRune(cmd, ':') && (runtime.GOOS != "windows" || !hookIsWinAbsPath(cmd)) {
 		return fmt.Sprintf("untrusted drive-relative/colon executable %q", cmd)
 	}
 	hasSep := strings.ContainsAny(cmd, `/\`)

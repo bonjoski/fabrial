@@ -39,15 +39,15 @@ func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
 		a := args[i]
 		switch a {
 		case "-h", "--help", "help":
-			fmt.Fprintln(stdout, "Usage: fabrial doctor [--strict] [--summary] [--airgap] [--json] [--why] [--fix] [--dir <path>]")
-			fmt.Fprintln(stdout, "\nProbe health and provenance of all 7 sovereign public security pillars.")
-			fmt.Fprintln(stdout, "  --strict        Fail closed (exit 1) if any pillar is DEGRADED or OFFLINE (also FABRIAL_DOCTOR_STRICT=1)")
-			fmt.Fprintln(stdout, "  --summary       Include top-level overall_status and ~/.fabrial self_state in JSON/text output")
-			fmt.Fprintln(stdout, "  --airgap        Run offline air-gap hermeticity audit")
-			fmt.Fprintln(stdout, "  --json          Emit structured JSON report")
-			fmt.Fprintln(stdout, "  --why           Include progressive-disclosure diagnostics on errors")
-			fmt.Fprintln(stdout, "  --fix           Automatically remediate degraded components")
-			fmt.Fprintln(stdout, "  --dir, -d <dir> Workspace directory to evaluate fabrial.yaml pins")
+			_, _ = fmt.Fprintln(stdout, "Usage: fabrial doctor [--strict] [--summary] [--airgap] [--json] [--why] [--fix] [--dir <path>]")
+			_, _ = fmt.Fprintln(stdout, "\nProbe health and provenance of all 7 sovereign public security pillars.")
+			_, _ = fmt.Fprintln(stdout, "  --strict        Fail closed (exit 1) if any pillar is DEGRADED or OFFLINE (also FABRIAL_DOCTOR_STRICT=1)")
+			_, _ = fmt.Fprintln(stdout, "  --summary       Include top-level overall_status and ~/.fabrial self_state in JSON/text output")
+			_, _ = fmt.Fprintln(stdout, "  --airgap        Run offline air-gap hermeticity audit")
+			_, _ = fmt.Fprintln(stdout, "  --json          Emit structured JSON report")
+			_, _ = fmt.Fprintln(stdout, "  --why           Include progressive-disclosure diagnostics on errors")
+			_, _ = fmt.Fprintln(stdout, "  --fix           Automatically remediate degraded components")
+			_, _ = fmt.Fprintln(stdout, "  --dir, -d <dir> Workspace directory to evaluate fabrial.yaml pins")
 			return 0
 		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1":
 			asJSON = true
@@ -66,7 +66,23 @@ func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
 		case "--strict", "-strict":
 			strictMode = true
 		case "--dir", "-d":
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "-") {
+			if i+1 < len(args) {
+				val := args[i+1]
+				if strings.TrimSpace(val) == "" || strings.HasPrefix(val, "-") {
+					ffe := &ux.FixForwardError{
+						Tool:           "fabrial",
+						Code:           "FABRIAL_MISSING_FLAG_VALUE",
+						Summary:        fmt.Sprintf("Missing directory argument for %s", a),
+						RemediationCmd: "fabrial doctor --dir <path>",
+						WhyOneLiner:    "Provide a non-flag workspace path after --dir.",
+						ExitCode:       2,
+					}
+					_ = ffe.Render(stderr, asJSON, showWhy)
+					return 2
+				}
+				projectDir = val
+				i++
+			} else {
 				ffe := &ux.FixForwardError{
 					Tool:           "fabrial",
 					Code:           "FABRIAL_MISSING_FLAG_VALUE",
@@ -78,8 +94,6 @@ func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
 				_ = ffe.Render(stderr, asJSON, showWhy)
 				return 2
 			}
-			projectDir = args[i+1]
-			i++
 		default:
 			if strings.HasPrefix(a, "--dir=") || strings.HasPrefix(a, "-d=") {
 				val := strings.TrimSpace(a[strings.IndexByte(a, '=')+1:])
@@ -117,17 +131,17 @@ func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
 		if report != nil {
 			if asJSON {
 				if data, jErr := doctor.FormatAirgapJSON(report); jErr == nil {
-					fmt.Fprintln(stdout, string(data))
+					_, _ = fmt.Fprintln(stdout, string(data))
 				}
 			} else {
-				fmt.Fprintln(stdout, doctor.FormatAirgapTable(report))
+				_, _ = fmt.Fprintln(stdout, doctor.FormatAirgapTable(report))
 			}
 		}
 		if err != nil {
 			if code, ok := renderFixForwardIfPresent(err, stderr, asJSON, showWhy); ok {
 				return code
 			}
-			fmt.Fprintf(stderr, "fabrial doctor --airgap: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "fabrial doctor --airgap: %v\n", err)
 			return 1
 		}
 		if report == nil || !report.AllPassed || report.EgressDetected {
@@ -149,21 +163,21 @@ func runDoctor(args []string, defaultDir string, stdout, stderr io.Writer) int {
 			data, err = doctor.FormatJSON(results)
 		}
 		if err == nil {
-			fmt.Fprintln(stdout, string(data))
+			_, _ = fmt.Fprintln(stdout, string(data))
 		}
 	} else {
-		fmt.Fprintln(stdout, doctor.FormatTable(results))
+		_, _ = fmt.Fprintln(stdout, doctor.FormatTable(results))
 		if selfState.PolicyCache != nil {
-			fmt.Fprintf(stdout, "Policy Cache:  [%s] mode=%s — %s\n", selfState.PolicyCache.Status, selfState.PolicyCache.Mode, selfState.PolicyCache.Details)
+			_, _ = fmt.Fprintf(stdout, "Policy Cache:  [%s] mode=%s — %s\n", selfState.PolicyCache.Status, selfState.PolicyCache.Mode, selfState.PolicyCache.Details)
 			if selfState.PolicyCache.Status == "FAIL" && selfState.PolicyCache.RemediationCmd != "" {
-				fmt.Fprintf(stdout, "   Fix: %s\n", selfState.PolicyCache.RemediationCmd)
+				_, _ = fmt.Fprintf(stdout, "   Fix: %s\n", selfState.PolicyCache.RemediationCmd)
 			}
 			for _, w := range selfState.PolicyCache.Warnings {
-				fmt.Fprintf(stdout, "   Warning: %s\n", ux.SanitizeSingleLine(w))
+				_, _ = fmt.Fprintf(stdout, "   Warning: %s\n", ux.SanitizeSingleLine(w))
 			}
 		}
 		if doSummary {
-			fmt.Fprintf(stdout, "Self-State: [%s] %s\n", selfState.Status, selfState.Details)
+			_, _ = fmt.Fprintf(stdout, "Self-State: [%s] %s\n", selfState.Status, selfState.Details)
 		}
 	}
 
@@ -234,7 +248,7 @@ func runFixWithStrict(args []string, defaultDir string, strictMode bool, stdout,
 
 	if targetPillar != "" {
 		if !asJSON {
-			fmt.Fprintf(stdout, "💎 Remediating degraded fabric component: %s...\n", targetPillar)
+			_, _ = fmt.Fprintf(stdout, "💎 Remediating degraded fabric component: %s...\n", targetPillar)
 		}
 		actions, updatedReport := fixer.FixPillar(ctx, doctor.PillarID(targetPillar))
 		if asJSON {
@@ -243,10 +257,10 @@ func runFixWithStrict(args []string, defaultDir string, strictMode bool, stdout,
 				"health":  updatedReport,
 			}
 			data, _ := json.MarshalIndent(out, "", "  ")
-			fmt.Fprintln(stdout, string(data))
+			_, _ = fmt.Fprintln(stdout, string(data))
 		} else {
-			fmt.Fprintln(stdout, doctor.FormatFixTable(actions))
-			fmt.Fprintf(stdout, "✔ %-12s [%-8s] %s\n", updatedReport.Pillar, updatedReport.Status, updatedReport.Details)
+			_, _ = fmt.Fprintln(stdout, doctor.FormatFixTable(actions))
+			_, _ = fmt.Fprintf(stdout, "✔ %-12s [%-8s] %s\n", updatedReport.Pillar, updatedReport.Status, updatedReport.Details)
 		}
 
 		if ffe := doctor.CheckRequiredHealth([]doctor.PillarHealth{updatedReport}); ffe != nil {
@@ -263,7 +277,7 @@ func runFixWithStrict(args []string, defaultDir string, strictMode bool, stdout,
 	}
 
 	if !asJSON {
-		fmt.Fprintln(stdout, "💎 Scanning and remediating degraded fabric components...")
+		_, _ = fmt.Fprintln(stdout, "💎 Scanning and remediating degraded fabric components...")
 	}
 	actions, updatedReports := fixer.FixAll(ctx)
 
@@ -273,13 +287,13 @@ func runFixWithStrict(args []string, defaultDir string, strictMode bool, stdout,
 			"health":  updatedReports,
 		}
 		data, _ := json.MarshalIndent(out, "", "  ")
-		fmt.Fprintln(stdout, string(data))
+		_, _ = fmt.Fprintln(stdout, string(data))
 	} else {
 		if len(actions) > 0 {
-			fmt.Fprintln(stdout, doctor.FormatFixTable(actions))
-			fmt.Fprintln(stdout, "\nRe-evaluating fabric diagnostics...")
+			_, _ = fmt.Fprintln(stdout, doctor.FormatFixTable(actions))
+			_, _ = fmt.Fprintln(stdout, "\nRe-evaluating fabric diagnostics...")
 		}
-		fmt.Fprintln(stdout, doctor.FormatTable(updatedReports))
+		_, _ = fmt.Fprintln(stdout, doctor.FormatTable(updatedReports))
 	}
 
 	if ffe := doctor.CheckRequiredHealth(updatedReports); ffe != nil {
