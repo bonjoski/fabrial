@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -17,7 +18,34 @@ import (
 	"github.com/bonjoski/fabrial/pkg/router"
 	"github.com/bonjoski/fabrial/pkg/supervisor"
 	"github.com/bonjoski/fabrial/pkg/ux"
+	"github.com/bonjoski/kit/logging"
 )
+
+func parseDaemonLogFormat(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "json":
+		return "json", nil
+	case "text":
+		return "text", nil
+	default:
+		return "", fmt.Errorf("invalid --log-format %q (must be json or text)", raw)
+	}
+}
+
+func parseDaemonLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("invalid --log-level %q (must be debug, info, warn, or error)", raw)
+	}
+}
 
 func handleDaemon(args []string) {
 	code := runDaemon(args, ".", os.Stdout, os.Stderr)
@@ -31,6 +59,8 @@ func runDaemon(args []string, projectDir string, stdout, stderr io.Writer) int {
 	showWhy := argsWantWhy(args)
 	waitReady := false
 	waitTimeout := 10 * time.Second
+	logFormat := "json"
+	logLevelRaw := "info"
 	action := "status"
 	actionSet := false
 
@@ -38,15 +68,17 @@ func runDaemon(args []string, projectDir string, stdout, stderr io.Writer) int {
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help" || a == "help":
-			_, _ = fmt.Fprintln(stdout, `Usage: fabrial daemon [status|start|stop|restart] [--wait] [--timeout <dur>] [--json]
+			_, _ = fmt.Fprintln(stdout, `Usage: fabrial daemon [status|start|stop|restart] [--wait] [--timeout <dur>] [--log-format json|text] [--log-level debug|info|warn|error] [--json]
 
 Manage resident local security fabric daemons (Locksmith, Argus, Aegisbox).
 
 Flags:
-  --wait              Poll until started daemons report ready (for 'start' / 'restart')
-  --timeout <dur>     Wait deadline for --wait (default: 10s)
-  --json              Emit machine-readable JSON status array
-  --why               Include progressive-disclosure errors`)
+  --wait                Poll until started daemons report ready (for 'start' / 'restart')
+  --timeout <dur>       Wait deadline for --wait (default: 10s)
+  --log-format <fmt>    Structured log format on stderr: json or text (default: json)
+  --log-level <lvl>     Minimum log level: debug, info, warn, error (default: info)
+  --json                Emit machine-readable JSON status array
+  --why                 Include progressive-disclosure errors`)
 			return 0
 		case a == "--json" || a == "-json" || a == "--json=true" || a == "--json=1" || a == "--json=false" || a == "--json=0":
 		case a == "--why" || a == "-why" || a == "--why=true" || a == "--why=false":
@@ -98,8 +130,44 @@ Flags:
 				return 2
 			}
 			waitTimeout = d
+		case a == "--log-format":
+			if i+1 < len(args) {
+				logFormat = args[i+1]
+				i++
+			} else {
+				ffe := &ux.FixForwardError{
+					Tool:           "fabrial",
+					Code:           "FABRIAL_MISSING_FLAG_VALUE",
+					Summary:        "Flag --log-format requires a value (json or text)",
+					RemediationCmd: "fabrial daemon status --log-format json",
+					WhyOneLiner:    "Provide json or text after --log-format.",
+					ExitCode:       2,
+				}
+				_ = ffe.Render(stderr, asJSON, showWhy)
+				return 2
+			}
+		case strings.HasPrefix(a, "--log-format="):
+			logFormat = a[len("--log-format="):]
+		case a == "--log-level":
+			if i+1 < len(args) {
+				logLevelRaw = args[i+1]
+				i++
+			} else {
+				ffe := &ux.FixForwardError{
+					Tool:           "fabrial",
+					Code:           "FABRIAL_MISSING_FLAG_VALUE",
+					Summary:        "Flag --log-level requires a value (debug, info, warn, or error)",
+					RemediationCmd: "fabrial daemon status --log-level info",
+					WhyOneLiner:    "Provide debug, info, warn, or error after --log-level.",
+					ExitCode:       2,
+				}
+				_ = ffe.Render(stderr, asJSON, showWhy)
+				return 2
+			}
+		case strings.HasPrefix(a, "--log-level="):
+			logLevelRaw = a[len("--log-level="):]
 		case strings.HasPrefix(a, "-"):
-			ffe := router.NewUnknownFlagError("fabrial daemon", a, "fabrial daemon --help", []string{"--wait", "--timeout", "--json", "--why", "--help"})
+			ffe := router.NewUnknownFlagError("fabrial daemon", a, "fabrial daemon --help", []string{"--wait", "--timeout", "--log-format", "--log-level", "--json", "--why", "--help"})
 			_ = ffe.Render(stderr, asJSON, showWhy)
 			return 2
 		default:
@@ -109,6 +177,38 @@ Flags:
 			}
 		}
 	}
+
+	parsedFormat, err := parseDaemonLogFormat(logFormat)
+	if err != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_INVALID_LOG_FORMAT",
+			Summary:        err.Error(),
+			RemediationCmd: "fabrial daemon status --log-format json",
+			WhyOneLiner:    "Supported log formats are json and text.",
+			ExitCode:       2,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return 2
+	}
+	parsedLevel, err := parseDaemonLogLevel(logLevelRaw)
+	if err != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "fabrial",
+			Code:           "FABRIAL_INVALID_LOG_LEVEL",
+			Summary:        err.Error(),
+			RemediationCmd: "fabrial daemon status --log-level info",
+			WhyOneLiner:    "Supported log levels are debug, info, warn, and error.",
+			ExitCode:       2,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return 2
+	}
+	slog.SetDefault(logging.NewLogger(logging.Config{
+		Format: parsedFormat,
+		Level:  parsedLevel,
+		Writer: stderr,
+	}))
 
 	sup := supervisor.NewSupervisorForDir(projectDir)
 	ctx := context.Background()
@@ -281,6 +381,11 @@ func handleCircuitBreaker(args []string) {
 
 	switch subcmd {
 	case "listen", "start", "run":
+		slog.SetDefault(logging.NewLogger(logging.Config{
+			Format: "json",
+			Level:  slog.LevelInfo,
+			Writer: os.Stderr,
+		}))
 		fmt.Printf("💎 Starting Fabrial Circuit Breaker tripwire on %s...\n", sockPath)
 		tw := circuitbreaker.NewTripwire(circuitbreaker.TripwireOptions{
 			SocketPath: sockPath,
@@ -293,7 +398,7 @@ func handleCircuitBreaker(args []string) {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if err := tw.Start(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "circuit-breaker: failed to start: %v\n", err)
+			slog.Error("circuit-breaker: failed to start", "error", err)
 			os.Exit(1)
 		}
 		defer func() { _ = tw.Stop() }()
@@ -303,7 +408,7 @@ func handleCircuitBreaker(args []string) {
 		case <-ctx.Done():
 			fmt.Println("\n💎 Shutting down circuit breaker tripwire...")
 		case err := <-tw.Errors():
-			fmt.Fprintf(os.Stderr, "circuit-breaker: fatal listener error: %v\n", err)
+			slog.Error("circuit-breaker: fatal listener error", "error", err)
 			_ = tw.Stop()
 			os.Exit(1)
 		}

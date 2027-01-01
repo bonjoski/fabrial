@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"github.com/bonjoski/fabrial/pkg/doctor"
 	"github.com/bonjoski/fabrial/pkg/supervisor"
 	"github.com/bonjoski/fabrial/pkg/version"
+	"github.com/bonjoski/kit/redact"
 )
 
 const (
@@ -55,6 +57,34 @@ type Config struct {
 	AuthToken  string
 	Doctor     DoctorInspector
 	Supervisor ServiceSupervisor
+}
+
+// LogValue implements slog.LogValuer, redacting AuthToken so Config can be safely logged.
+func (c Config) LogValue() slog.Value {
+	tok := "[EMPTY]"
+	if strings.TrimSpace(c.AuthToken) != "" {
+		tok = "[REDACTED]"
+	}
+	return slog.GroupValue(
+		slog.String("socket_path", c.SocketPath),
+		slog.String("tcp_addr", c.TCPAddr),
+		slog.String("token_path", c.TokenPath),
+		slog.String("auth_token", tok),
+	)
+}
+
+// String implements fmt.Stringer, redacting AuthToken.
+func (c Config) String() string {
+	tok := "[EMPTY]"
+	if strings.TrimSpace(c.AuthToken) != "" {
+		tok = "[REDACTED]"
+	}
+	return fmt.Sprintf("Config{SocketPath:%q, TCPAddr:%q, TokenPath:%q, AuthToken:%s}", c.SocketPath, c.TCPAddr, c.TokenPath, tok)
+}
+
+// GoString implements fmt.GoStringer, redacting AuthToken.
+func (c Config) GoString() string {
+	return c.String()
 }
 
 // DefaultSocketPath returns the standard location for ~/.fabrial/fabrial.sock.
@@ -96,7 +126,7 @@ type serverRun struct {
 // Server serves the Fabrial control plane over Unix socket and/or TCP.
 type Server struct {
 	cfg         Config
-	authToken   string
+	authToken   redact.Secret[string]
 	tokenErr    error
 	mux         *http.ServeMux
 	lifecycleMu sync.Mutex
@@ -135,14 +165,15 @@ func NewServer(cfg Config) *Server {
 		cfg.Supervisor = supervisor.NewDefaultSupervisor()
 	}
 
-	var tok string
+	var tok redact.Secret[string]
 	var tokErr error
 	if strings.TrimSpace(cfg.AuthToken) != "" {
-		tok = strings.TrimSpace(cfg.AuthToken)
+		tok = redact.NewSecret(strings.TrimSpace(cfg.AuthToken))
+		cfg.AuthToken = ""
 	} else {
 		tok, tokErr = loadOrCreateServerToken(cfg.TokenPath)
-		if tok == "" {
-			tok = generateRandomToken()
+		if tok.IsEmpty() {
+			tok = redact.NewSecret(generateRandomToken())
 		}
 	}
 
@@ -161,7 +192,7 @@ func NewServer(cfg Config) *Server {
 
 // AuthToken returns the active bearer token required for mutating /api/v1/* endpoints.
 func (s *Server) AuthToken() string {
-	return s.authToken
+	return s.authToken.Reveal()
 }
 
 func generateRandomToken() string {
@@ -170,52 +201,52 @@ func generateRandomToken() string {
 	return hex.EncodeToString(b)
 }
 
-func loadOrCreateServerToken(tokenPath string) (string, error) {
+func loadOrCreateServerToken(tokenPath string) (redact.Secret[string], error) {
 	if fi, err := os.Lstat(tokenPath); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("refusing symlinked server token file %s", tokenPath)
+			return redact.Secret[string]{}, fmt.Errorf("refusing symlinked server token file %s", tokenPath)
 		}
 		if !fi.Mode().IsRegular() {
-			return "", fmt.Errorf("refusing non-regular server token file %s", tokenPath)
+			return redact.Secret[string]{}, fmt.Errorf("refusing non-regular server token file %s", tokenPath)
 		}
 		if runtime.GOOS != "windows" && fi.Mode().Perm()&0077 != 0 {
-			return "", fmt.Errorf("insecure permissions %04o on server token file %s (expected 0600)", fi.Mode().Perm(), tokenPath)
+			return redact.Secret[string]{}, fmt.Errorf("insecure permissions %04o on server token file %s (expected 0600)", fi.Mode().Perm(), tokenPath)
 		}
 		data, readErr := os.ReadFile(tokenPath)
 		if readErr != nil {
-			return "", fmt.Errorf("read server token file %s: %w", tokenPath, readErr)
+			return redact.Secret[string]{}, fmt.Errorf("read server token file %s: %w", tokenPath, readErr)
 		}
 		trimmed := strings.TrimSpace(string(data))
 		if len(trimmed) >= 32 {
-			return trimmed, nil
+			return redact.NewSecret(trimmed), nil
 		}
 	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("stat server token file %s: %w", tokenPath, err)
+		return redact.Secret[string]{}, fmt.Errorf("stat server token file %s: %w", tokenPath, err)
 	}
 
 	dir := filepath.Dir(tokenPath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", fmt.Errorf("create token directory %s: %w", dir, err)
+		return redact.Secret[string]{}, fmt.Errorf("create token directory %s: %w", dir, err)
 	}
 
 	tok := generateRandomToken()
 	tmpPath := fmt.Sprintf("%s.tmp.%d", tokenPath, os.Getpid())
 	if err := os.WriteFile(tmpPath, []byte(tok+"\n"), 0600); err != nil {
-		return "", fmt.Errorf("write temporary token %s: %w", tmpPath, err)
+		return redact.Secret[string]{}, fmt.Errorf("write temporary token %s: %w", tmpPath, err)
 	}
 	if err := os.Chmod(tmpPath, 0600); err != nil {
 		if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
 			// best-effort cleanup
 		}
-		return "", fmt.Errorf("chmod temporary token %s: %w", tmpPath, err)
+		return redact.Secret[string]{}, fmt.Errorf("chmod temporary token %s: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, tokenPath); err != nil {
 		if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
 			// best-effort cleanup
 		}
-		return "", fmt.Errorf("rename token file %s: %w", tokenPath, err)
+		return redact.Secret[string]{}, fmt.Errorf("rename token file %s: %w", tokenPath, err)
 	}
-	return tok, nil
+	return redact.NewSecret(tok), nil
 }
 
 // setupRoutes registers all control plane endpoints with DNS rebinding and bearer auth defenses.
@@ -243,7 +274,7 @@ func isMutatingAPIRequest(r *http.Request) bool {
 }
 
 func (s *Server) checkBearerAuth(r *http.Request) bool {
-	if s.tokenErr != nil || s.authToken == "" {
+	if s.tokenErr != nil || s.authToken.IsEmpty() {
 		return false
 	}
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -252,10 +283,11 @@ func (s *Server) checkBearerAuth(r *http.Request) bool {
 		return false
 	}
 	supplied := strings.TrimSpace(hdr[len(prefix):])
-	if len(supplied) != len(s.authToken) {
+	expected := s.authToken.Reveal()
+	if len(supplied) != len(expected) {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(supplied), []byte(s.authToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(supplied), []byte(expected)) == 1
 }
 
 // Handler returns the HTTP handler with host/origin validation, request body cap, and bearer auth.

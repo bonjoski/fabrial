@@ -337,8 +337,11 @@ fabrial gc [--dry-run] [--json]
 Manages resident fabric daemons (Locksmith, Argus, Aegisbox):
 
 ```bash
-fabrial daemon [status|start|stop|restart] [--wait] [--timeout 10s] [--json]
+fabrial daemon [status|start|stop|restart] [--wait] [--timeout 10s] [--log-format json|text] [--log-level debug|info|warn|error] [--json]
 ```
+
+- `--log-format=json|text`: Structured log format on `stderr` (default: `json`).
+- `--log-level=debug|info|warn|error`: Minimum log level (default: `info`).
 
 ### `fabrial init --rollback` & `fabrial integrate`
 Preview or apply 7-client IDE MCP/hook integrations (`fabrial init --mcp|--hooks`), roll back `.bak.*` backups (`fabrial init --rollback`), or bootstrap Super.Engineering slash commands (`/stack-doctor`, `/pre-flight`):
