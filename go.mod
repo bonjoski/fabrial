@@ -3,7 +3,7 @@ module github.com/bonjoski/fabrial
 go 1.27.5
 
 require (
-	github.com/bonjoski/airlock v0.12.3
+	github.com/bonjoski/airlock v0.13.10
 	github.com/bonjoski/kit v0.1.3
 	github.com/bonjoski/kit/uds v0.1.0
 	github.com/charmbracelet/bubbletea v1.3.10
