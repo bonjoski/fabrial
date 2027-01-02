@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -97,27 +98,29 @@ func TestAdversarial_ChildSessionScopeEscalation(t *testing.T) {
 }
 
 func TestAdversarial_ChildSessionExpiredParent(t *testing.T) {
-	ctx := context.Background()
-	sm := NewSessionManager()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		sm := NewSessionManager()
 
-	// Master session with 10ms TTL
-	masterGrant, err := sm.BeginSession(ctx, SessionConfig{
-		TTL: 10 * time.Millisecond,
+		// Master session with 10ms TTL
+		masterGrant, err := sm.BeginSession(ctx, SessionConfig{
+			TTL: 10 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("failed to create master session: %v", err)
+		}
+
+		time.Sleep(25 * time.Millisecond)
+
+		// Attempt derivation on expired parent
+		_, err = sm.DeriveChildSession(ctx, masterGrant.ID, "task_expired", []string{"read"})
+		if err == nil {
+			t.Fatal("expected derivation from expired parent to fail, but succeeded")
+		}
+		if !errors.Is(err, ErrSessionNotFound) && !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("expected ErrSessionExpired or ErrSessionNotFound, got: %v", err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("failed to create master session: %v", err)
-	}
-
-	time.Sleep(25 * time.Millisecond)
-
-	// Attempt derivation on expired parent
-	_, err = sm.DeriveChildSession(ctx, masterGrant.ID, "task_expired", []string{"read"})
-	if err == nil {
-		t.Fatal("expected derivation from expired parent to fail, but succeeded")
-	}
-	if !errors.Is(err, ErrSessionNotFound) && !errors.Is(err, ErrSessionExpired) {
-		t.Fatalf("expected ErrSessionExpired or ErrSessionNotFound, got: %v", err)
-	}
 }
 
 func TestAdversarial_ForgedParentSession(t *testing.T) {

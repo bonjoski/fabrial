@@ -30,17 +30,26 @@ func TestSimulatedMultiStepExfiltrationTriggeringCircuitBreaker(t *testing.T) {
 	forensicDir := filepath.Join(tmpDir, "forensics")
 
 	// 1. Mock Locksmith & Conjoiner Sockets
-	lsListener, _ := net.Listen("unix", lsSock)
+	lsListener, err := net.Listen("unix", lsSock)
+	if err != nil {
+		t.Fatalf("Failed to listen on locksmith socket: %v", err)
+	}
+	var srvWG sync.WaitGroup
+	defer srvWG.Wait()
 	defer lsListener.Close()
 	var revokedTickets []string
 	var mockMu sync.Mutex
+	srvWG.Add(1)
 	go func() {
+		defer srvWG.Done()
 		for {
 			c, err := lsListener.Accept()
 			if err != nil {
 				return
 			}
+			srvWG.Add(1)
 			go func(conn net.Conn) {
+				defer srvWG.Done()
 				defer conn.Close()
 				dec := json.NewDecoder(conn)
 				for dec.More() {
@@ -57,16 +66,23 @@ func TestSimulatedMultiStepExfiltrationTriggeringCircuitBreaker(t *testing.T) {
 		}
 	}()
 
-	cjListener, _ := net.Listen("unix", cjSock)
+	cjListener, err := net.Listen("unix", cjSock)
+	if err != nil {
+		t.Fatalf("Failed to listen on conjoiner socket: %v", err)
+	}
 	defer cjListener.Close()
 	var revokedSessions []string
+	srvWG.Add(1)
 	go func() {
+		defer srvWG.Done()
 		for {
 			c, err := cjListener.Accept()
 			if err != nil {
 				return
 			}
+			srvWG.Add(1)
 			go func(conn net.Conn) {
+				defer srvWG.Done()
 				defer conn.Close()
 				dec := json.NewDecoder(conn)
 				for dec.More() {
@@ -115,13 +131,8 @@ func TestSimulatedMultiStepExfiltrationTriggeringCircuitBreaker(t *testing.T) {
 	}
 	defer tw.Stop()
 
-	time.Sleep(50 * time.Millisecond)
-
-	// 4. Connect Argus alert dispatcher to socket
-	argusConn, err := net.DialTimeout("unix", sockPath, 500*time.Millisecond)
-	if err != nil {
-		t.Fatalf("Failed to connect to tripwire socket: %v", err)
-	}
+	// 4. Connect Argus alert dispatcher to socket (retry until Unix socket listener is ready)
+	argusConn := dialUnixReady(t, sockPath, 2*time.Second)
 	defer argusConn.Close()
 
 	// 5. Construct simulated Quarry multi-step exfiltration alert
@@ -195,7 +206,15 @@ func TestSimulatedMultiStepExfiltrationTriggeringCircuitBreaker(t *testing.T) {
 		}
 
 		// Verify session revocations dispatched
-		time.Sleep(50 * time.Millisecond)
+		eventually(t, 2*time.Second, func() bool {
+			mockMu.Lock()
+			defer mockMu.Unlock()
+			return len(revokedTickets) > 0 && len(revokedSessions) > 0
+		}, "expected Locksmith ticket and Conjoiner session revocations")
+		// Drain accept and decoder goroutines to EOF before asserting final slices.
+		_ = lsListener.Close()
+		_ = cjListener.Close()
+		srvWG.Wait()
 		mockMu.Lock()
 		if len(revokedTickets) == 0 || revokedTickets[0] != "st-session-ticket-secret-99" {
 			t.Errorf("Locksmith ticket revocation missing or incorrect: %v", revokedTickets)

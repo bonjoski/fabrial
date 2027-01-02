@@ -52,6 +52,7 @@ func TestAdversarial_FAB08_EightSubagentFlockConcurrency(t *testing.T) {
 					break
 				}
 			}
+			// Real-OS cross-process flock contention window: hold slot briefly so concurrent subagents overlap.
 			time.Sleep(25 * time.Millisecond)
 			currentActive.Add(-1)
 			lease.Release()

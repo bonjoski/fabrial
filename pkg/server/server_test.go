@@ -163,11 +163,8 @@ func TestServer_EventsSSE(t *testing.T) {
 		t.Fatalf("expected initial event: connected, got: %s", line)
 	}
 
-	// Trigger broadcast
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		srv.BroadcastEvent(`{"status":"online"}`)
-	}()
+	// Trigger broadcast (client is already registered prior to event: connected)
+	srv.BroadcastEvent(`{"status":"online"}`)
 
 	// Wait for broadcast line
 	found := false

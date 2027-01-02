@@ -20,6 +20,7 @@ import (
 	"github.com/bonjoski/fabrial/pkg/router"
 	"github.com/bonjoski/fabrial/pkg/session"
 	"github.com/bonjoski/fabrial/pkg/ux"
+	"go.uber.org/goleak"
 )
 
 func TestMain(m *testing.M) {
@@ -33,6 +34,12 @@ func TestMain(m *testing.M) {
 	_ = os.Unsetenv("BONJOSKI_POLICY_FABRIAL")
 
 	code := m.Run()
+	if code == 0 {
+		if err := goleak.Find(); err != nil {
+			_, _ = os.Stderr.WriteString("goleak: " + err.Error() + "\n")
+			code = 1
+		}
+	}
 	_ = os.RemoveAll(isoDir)
 	os.Exit(code)
 }

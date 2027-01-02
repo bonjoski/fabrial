@@ -156,7 +156,7 @@ func TestStartProcess_DetachedAndCancelHelper(t *testing.T) {
 		if pid <= 0 {
 			t.Fatalf("expected positive pid, got %d", pid)
 		}
-		// Give OS scheduler a brief moment and confirm detached child outlives StartProcess return.
+		// Real-OS subprocess liveness check: give OS scheduler a brief moment and confirm detached child outlives StartProcess return.
 		time.Sleep(50 * time.Millisecond)
 		if !isProcessAlive(pid) {
 			t.Fatalf("expected detached process %d to remain alive after StartProcess returned", pid)

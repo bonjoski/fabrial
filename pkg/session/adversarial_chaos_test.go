@@ -169,6 +169,7 @@ func TestAcquireFileLock_ConcurrentCreate(t *testing.T) {
 				errCh <- err
 				return
 			}
+			// Real-OS flock contention window: hold lock briefly across goroutines.
 			time.Sleep(5 * time.Millisecond)
 			if err := lk.Release(); err != nil {
 				errCh <- err

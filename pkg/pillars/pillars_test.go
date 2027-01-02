@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/bonjoski/fabrial/pkg/ux"
+	"go.uber.org/goleak"
 )
 
 // compiledFixtures caches real compiled Go binaries once per test run so unit and
@@ -30,6 +31,12 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if fixtureRoot != "" {
 		_ = os.RemoveAll(fixtureRoot)
+	}
+	if code == 0 {
+		if err := goleak.Find(); err != nil {
+			_, _ = os.Stderr.WriteString("goleak: " + err.Error() + "\n")
+			code = 1
+		}
 	}
 	os.Exit(code)
 }

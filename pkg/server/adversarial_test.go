@@ -187,16 +187,25 @@ func TestAdversarial_SSE_ClientCapacityLimit(t *testing.T) {
 	_ = clients[0].Body.Close()
 
 	var respRetry *http.Response
-	for i := 0; i < 20; i++ {
-		time.Sleep(50 * time.Millisecond)
+	retryDeadline := time.NewTimer(2 * time.Second)
+	defer retryDeadline.Stop()
+	retryTicker := time.NewTicker(20 * time.Millisecond)
+	defer retryTicker.Stop()
+retryLoop:
+	for {
 		reqRetry, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events", nil)
 		resp, rErr := http.DefaultClient.Do(reqRetry)
 		if rErr == nil {
 			if resp.StatusCode == http.StatusOK {
 				respRetry = resp
-				break
+				break retryLoop
 			}
 			_ = resp.Body.Close()
+		}
+		select {
+		case <-retryDeadline.C:
+			break retryLoop
+		case <-retryTicker.C:
 		}
 	}
 	if respRetry == nil {

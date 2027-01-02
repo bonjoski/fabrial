@@ -14,6 +14,51 @@ import (
 	"time"
 )
 
+func dialUnixReady(t *testing.T, sockPath string, timeout time.Duration) net.Conn {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		conn, err := net.DialTimeout("unix", sockPath, 500*time.Millisecond)
+		if err == nil {
+			return conn
+		}
+		lastErr = err
+		select {
+		case <-deadline.C:
+			t.Fatalf("failed to dial %s within %v: %v", sockPath, timeout, lastErr)
+		case <-ticker.C:
+		}
+	}
+}
+
+func eventually(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-deadline.C:
+			if !cond() {
+				t.Fatal(msg)
+			}
+			return
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		}
+	}
+}
+
 func TestProcessFreezeAndResume(t *testing.T) {
 	// Spawn dummy worker process
 	cmd := exec.Command("sleep", "30")
@@ -65,17 +110,23 @@ func TestRevocationHook(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Locksmith listener error: %v", err)
 	}
+	var srvWG sync.WaitGroup
+	defer srvWG.Wait()
 	defer lsListener.Close()
 
 	var lsReceived []map[string]any
 	var lsMu sync.Mutex
+	srvWG.Add(1)
 	go func() {
+		defer srvWG.Done()
 		for {
 			conn, err := lsListener.Accept()
 			if err != nil {
 				return
 			}
+			srvWG.Add(1)
 			go func(c net.Conn) {
+				defer srvWG.Done()
 				defer c.Close()
 				dec := json.NewDecoder(c)
 				for dec.More() {
@@ -99,13 +150,17 @@ func TestRevocationHook(t *testing.T) {
 
 	var cjReceived []map[string]any
 	var cjMu sync.Mutex
+	srvWG.Add(1)
 	go func() {
+		defer srvWG.Done()
 		for {
 			conn, err := cjListener.Accept()
 			if err != nil {
 				return
 			}
+			srvWG.Add(1)
 			go func(c net.Conn) {
+				defer srvWG.Done()
 				defer c.Close()
 				dec := json.NewDecoder(c)
 				for dec.More() {
@@ -144,7 +199,20 @@ func TestRevocationHook(t *testing.T) {
 		t.Error("Expected Conjoiner revocation to succeed")
 	}
 
-	time.Sleep(100 * time.Millisecond)
+	eventually(t, 2*time.Second, func() bool {
+		lsMu.Lock()
+		lsLen := len(lsReceived)
+		lsMu.Unlock()
+		cjMu.Lock()
+		cjLen := len(cjReceived)
+		cjMu.Unlock()
+		return lsLen >= 2 && cjLen >= 1
+	}, "expected 2 Locksmith payloads and 1 Conjoiner payload")
+
+	// Drain all accept and decoder goroutines to EOF so any spurious extra payload is observed.
+	_ = lsListener.Close()
+	_ = cjListener.Close()
+	srvWG.Wait()
 
 	lsMu.Lock()
 	if len(lsReceived) != 2 {
@@ -200,13 +268,8 @@ func TestTripwireEndToEnd(t *testing.T) {
 	}
 	defer tw.Stop()
 
-	time.Sleep(50 * time.Millisecond)
-
-	// Connect as Argus pushing an alert
-	conn, err := net.DialTimeout("unix", sockPath, 500*time.Millisecond)
-	if err != nil {
-		t.Fatalf("Failed to dial tripwire socket: %v", err)
-	}
+	// Connect as Argus pushing an alert (retry until Unix socket listener is ready)
+	conn := dialUnixReady(t, sockPath, 2*time.Second)
 	defer conn.Close()
 
 	alert := &Alert{
