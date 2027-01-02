@@ -167,6 +167,8 @@ func TestCLI_StartupPolicyFailClosedRedactedAndExemptions(t *testing.T) {
 	})
 
 	t.Run("behavioral enforcement of default_tier and max_subagent_workers", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		setTestHome(t, tmpHome)
 		t.Setenv("BONJOSKI_POLICY_FABRIAL", `{"default_tier":"aegisbox","required_tiers":{"gofmt":"aegisbox"},"max_subagent_workers":1,"escalate_shell_builtins":true,"fail_closed_on_error":true}`)
 
 		// 1. default_tier=aegisbox & required_tiers elevate unmatched/gofmt commands to Tier 2.
@@ -191,8 +193,6 @@ func TestCLI_StartupPolicyFailClosedRedactedAndExemptions(t *testing.T) {
 		}
 
 		// 3. session child enforces max_subagent_workers=1 fail-closed with ExitPolicyBlock (12).
-		tmpHome := t.TempDir()
-		setTestHome(t, tmpHome)
 		sm := session.NewSessionManager()
 		master, err := sm.BeginSession(t.Context(), session.SessionConfig{
 			WorkspacePath:      t.TempDir(),
