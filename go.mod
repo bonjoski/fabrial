@@ -6,7 +6,7 @@ require (
 	github.com/bonjoski/airlock v0.12.3
 	github.com/bonjoski/kit v0.1.3
 	github.com/bonjoski/kit/uds v0.1.0
-	github.com/charmbracelet/bubbletea v1.3.10
+	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/klauspost/compress v1.20.5
 	go.uber.org/goleak v1.3.0
